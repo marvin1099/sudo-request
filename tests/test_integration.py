@@ -8,6 +8,7 @@ steals password keystrokes from sudo).
 """
 
 import json
+import base64
 import os
 import sys
 import threading
@@ -16,7 +17,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from helpers import DaemonCase, base_config
+from helpers import DaemonCase, base_config, load_script
 
 
 class RoundtripTest(DaemonCase, unittest.TestCase):
@@ -104,6 +105,30 @@ class AuditLogTest(DaemonCase, unittest.TestCase):
         self.assertEqual(entries[-1]["stdout"], "out\n")
         self.assertEqual(entries[-1]["stderr"], "err\n")
 
+    def test_phrase_authorized_setting_change_is_logged_without_phrase(self):
+        phrase = "maple amber river sparrow"
+        mod = load_script()
+        self.start_daemon({
+            "audit_log": "{TMP}/audit.jsonl",
+            "auto_accept": False,
+            "special_access": {
+                "settings_phrases": [mod._new_phrase_record(phrase)],
+                "password_phrases": [],
+            },
+        })
+
+        out = self.run_client("-s", "set", "auto_accept", "on", phrase)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        entries = self.read_audit()
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry["mode"], "settings")
+        self.assertEqual(entry["operation"], "set")
+        self.assertEqual(entry["setting"], "auto_accept")
+        self.assertEqual(entry["value"], "on")
+        self.assertEqual(entry["decision"], "changed")
+        self.assertNotIn(phrase, json.dumps(entry))
+
 
 class DenyTest(DaemonCase, unittest.TestCase):
     def test_confirm_timeout_denies(self):
@@ -147,6 +172,93 @@ class PasswordTest(DaemonCase, unittest.TestCase):
         self.assertEqual(out.returncode, 0)
         self.assertEqual(out.stdout, b"unlocked\n")
         self.assertNotIn("unknown command 'secret'", self.daemon_log_text())
+
+
+class SpecialAccessTest(DaemonCase, unittest.TestCase):
+    def setUp(self):
+        phrases = [
+            "maple amber river sparrow",
+            "copper meadow quiet lantern",
+            "willow planet cedar orbit",
+            "orange fox valley sail",
+        ]
+        mod = load_script()
+        records = [mod._new_phrase_record(phrase) for phrase in phrases]
+        self.phrases = phrases
+        self.start_daemon({
+            "auto_accept": False,
+            "special_access": {
+                "settings_phrases": records,
+                "password_phrases": [],
+            },
+        })
+
+    def test_pull_is_phrase_free_and_settings_codes_are_one_use(self):
+        out = self.run_client("-s", "pull")
+        self.assertEqual(out.returncode, 0)
+        state = json.loads(out.stdout)
+        self.assertFalse(state["auto_accept"])
+        self.assertEqual(state["settings_phrases_remaining"], 4)
+
+        out = self.run_client("-s", "set", "auto_accept", "on",
+                              self.phrases[0])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(b"auto_accept=on", out.stdout)
+        state = json.loads(self.run_client("-s", "pull").stdout)
+        self.assertTrue(state["auto_accept"])
+        self.assertEqual(state["settings_phrases_remaining"], 3)
+
+        reused = self.run_client("-s", "set", "auto_accept", "off",
+                                 self.phrases[0])
+        self.assertEqual(reused.returncode, 1)
+        out = self.run_client("-s", "set", "auto_accept", "off",
+                              self.phrases[1])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        out = self.run_client("-s", "set", "keep_sudo", "on",
+                              self.phrases[2])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        state = json.loads(self.run_client("-s", "pull").stdout)
+        self.assertTrue(state["keep_sudo"])
+        out = self.run_client("-s", "set", "keep_sudo", "off",
+                              self.phrases[3])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        state = json.loads(self.run_client("-s", "pull").stdout)
+        self.assertFalse(state["auto_accept"])
+        self.assertFalse(state["keep_sudo"])
+
+
+class SpecialPasswordTest(DaemonCase, unittest.TestCase):
+    def setUp(self):
+        self.phrase = "walnut orbit harbor moonlight"
+        mod = load_script()
+        record = mod._new_phrase_record(self.phrase)
+        # The test-only fake gpg yields the fake sudo password for decrypt.
+        record["encrypted_password"] = base64.b64encode(
+            b"fake-ciphertext").decode("ascii")
+        self.start_daemon({
+            "auto_accept": True,
+            "keep_sudo": True,
+            "special_access": {
+                "settings_phrases": [],
+                "password_phrases": [record],
+            },
+        }, extra_env={"FAKE_SUDO_UNLOCKED": "0",
+                      "FAKE_SUDO_PASSWORD": "secret"})
+
+    def test_password_phrase_refreshes_ticket_without_running_a_command(self):
+        out = self.run_client("-s", "passphrase", self.phrase)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout,
+                         b"sudo timestamp refreshed; no command was run\n")
+        self.assertNotIn(self.phrase.encode(), self.daemon_log_text().encode())
+
+        command = self.run_client("echo", "one-time-unlocked-command")
+        self.assertEqual(command.returncode, 0, command.stderr)
+        self.assertEqual(command.stdout, b"one-time-unlocked-command\n")
+
+        reused = self.run_client("-s", "passphrase", self.phrase)
+        self.assertEqual(reused.returncode, 1)
+        self.assertIn(b"invalid, already used", reused.stderr)
 
 
 if __name__ == "__main__":

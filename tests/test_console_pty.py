@@ -7,6 +7,7 @@ terminal window.
 
 import contextlib
 import io
+import json
 import os
 import pty
 import shutil
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -92,6 +94,60 @@ class InstantKeyTest(unittest.TestCase):
         before = (d.keep_sudo, d.auto_accept)
         self.con.press(b"s")
         self.assertEqual((d.keep_sudo, d.auto_accept), before)
+
+    def test_g_starts_phrase_setup(self):
+        setup = mock.Mock()
+        self.con.daemon.generate_passphrases = setup
+        self.con.press(b"g")
+        setup.assert_called_once_with()
+
+    def test_g_generates_and_saves_both_phrase_pools(self):
+        d = self.con.daemon
+        d.keep_sudo = False
+        messages = []
+        d.console.say = messages.append
+        with (mock.patch.object(
+                  mod, "read_masked_password",
+                  side_effect=["fake-password", "fake-password"]),
+              mock.patch.object(
+                  mod.subprocess, "run",
+                  return_value=type("Result", (), {"returncode": 0})()),
+              mock.patch.object(mod, "_gpg_encrypt", return_value=b"cipher"),
+              mock.patch.object(mod.shutil, "which",
+                                return_value="/usr/bin/gpg")):
+            self.con.press(b"g", settle=3)
+
+        self.assertTrue(any("Settings phrases" in msg for msg in messages))
+        self.assertTrue(any("Password phrases" in msg for msg in messages))
+        numbered = [msg for msg in messages if msg.strip()[:2].isdigit()]
+        self.assertEqual(len(numbered), 2 * mod.PHRASE_POOL_SIZE)
+        cfgfile = os.path.join(self.con._cfgdir, "sudo-request", "config.json")
+        with open(cfgfile, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        access = cfg["special_access"]
+        self.assertEqual(len(access["settings_phrases"]), mod.PHRASE_POOL_SIZE)
+        self.assertEqual(len(access["password_phrases"]), mod.PHRASE_POOL_SIZE)
+        self.assertNotIn("fake-password", json.dumps(cfg))
+        self.assertEqual(os.stat(cfgfile).st_mode & 0o777, 0o600)
+
+    def test_password_input_masks_each_character_and_handles_backspace(self):
+        captured = io.StringIO()
+        result = {}
+
+        def read_password():
+            with self.con.daemon.console.interactive_prompt():
+                result["password"] = mod.read_masked_password("Password: ")
+
+        with mock.patch.object(mod.sys, "stderr", captured):
+            reader = threading.Thread(target=read_password)
+            reader.start()
+            time.sleep(0.4)  # let the console input loop observe the pause
+            os.write(self.con._mfd, "aé\bZ\n".encode("utf-8"))
+            reader.join(timeout=3)
+
+        self.assertFalse(reader.is_alive(), "masked password input hung")
+        self.assertEqual(result.get("password"), "aZ")
+        self.assertEqual(captured.getvalue(), "Password: **\b \b*\n")
 
     def test_answer_without_enter(self):
         out = {}

@@ -8,8 +8,10 @@ or deny it. Single file, standard library only (Python 3).
 > of all code. Personal tool, shared in case it's useful to others.
 
 Ideal with an app like OpenCode where commands get run for you: the
-agent runs `sudo-request …` instead of `sudo …`, and **you** approve
-each privileged command in the daemon window. See `SKILL.md`.
+agent runs `sudo-request …` instead of `sudo …`, and **you** normally
+approve each privileged command in the daemon window. Optional one-time
+phrases can refresh the sudo ticket or change runtime approval settings.
+See `SKILL.md`.
 
 ```sh
 sudo-request pacman -Syu
@@ -17,7 +19,9 @@ echo foo | sudo-request tee /etc/example.conf
 sudo-request -u paru -Syu
 ```
 
-Requirements: Linux, Python 3, `sudo`, and a terminal emulator.
+Requirements: Linux, Python 3, `sudo`, and a terminal emulator. GnuPG
+(`gpg`) is required to generate phrase lists and to use password phrases;
+ordinary requests, `-s pull`, and `-s set` do not require it.
 
 ## Download & Install
 
@@ -38,6 +42,11 @@ chmod +x ~/.local/bin/sudo-request
 Or from source: copy the `sudo-request` file anywhere on your `PATH`
 and make it executable.
 
+For an agent-facing installation where the executable must not be editable
+by your regular user, use the root-owned installation described under
+[agent installation permissions](#agent-installation-permissions) instead
+of the user-local quickstart above.
+
 ## Skill install (for AI agents)
 
 `SKILL.md` teaches an agent to use `sudo-request` instead of `sudo`.
@@ -56,14 +65,15 @@ cp ~/Downloads/SKILL.sudo-request.md \
 
 **Who is in control:**
 
-- The **daemon runs as you, in your terminal, and answers only to you.**
-  It holds the sudo timestamp and executes. It starts **automatically**
-  on first use (a terminal window pops up) and serves until you close it.
-- The **`sudo-request` command is only a messenger** over a Unix socket.
-  It cannot approve anything — approval happens exclusively by pressing
-  keys in the daemon window.
-- The daemon's control entrypoint is internal and undocumented on
-  purpose.
+- The **daemon runs as you, in its terminal**, holds the sudo timestamp,
+  and executes commands. It starts **automatically** on first use (a
+  terminal window pops up) and serves until you close it.
+- The **`sudo-request` command is a messenger** over a same-user Unix
+  socket. Ordinary requests require approval in the daemon window unless
+  `auto_accept` is on. The documented `-s` routes allow phrase-protected
+  runtime setting changes or one-time sudo-ticket refreshes.
+- The daemon's private control entrypoint stays internal; only the
+  documented `-s` operations are exposed to clients.
 
 ```
  your shell                  daemon terminal (yours, auto-spawned)
@@ -87,11 +97,66 @@ starts with `-`. Everything else is the command, verbatim.
 | ------ | -------------------------------------------------------------- |
 | `-u`   | delegated mode: run as your user with a usable sudo timestamp  |
 | `-p`   | pass the rest through verbatim (for commands starting with `-`) |
+| `-s`   | special one-time phrase actions; forms below                    |
 | `-h`   | show help (`--help` also works, nothing else long does)        |
 | `-v`   | print version                                                  |
 
 Letters combine (`-up`). A leading `-p` forces literal treatment:
 `sudo-request -p -weird-flag` runs `-weird-flag` instead of erroring.
+Use `-s` on its own; it does not combine with other short options.
+
+### One-time phrase access
+
+To configure access, press **`g` in the spawned daemon terminal**. Enter
+your sudo password twice when prompted. The daemon verifies it, then
+prints two separate lists of ten 12-word phrases:
+
+- **Settings phrases** each authorize one runtime change to `auto_accept`
+  or `keep_sudo`.
+- **Password phrases** each unlock the encrypted sudo password once and
+  refresh the daemon's sudo ticket; they do not run a command.
+
+Save the lists somewhere private when they are printed; the phrases are
+not stored in plaintext or shown again. Pressing `g` again replaces all
+remaining phrases (after a `REPLACE` confirmation) and the encrypted
+password. It invalidates unused phrases from the previous lists.
+
+```sh
+sudo-request -s pull
+sudo-request -s set auto_accept on  "<one settings phrase>"
+sudo-request -s set keep_sudo off   "<one settings phrase>"
+sudo-request -s passphrase "<one password phrase>"
+sudo-request pacman -Syu
+```
+
+`-s pull` is read-only and requires no phrase. It reports the current
+runtime settings, how many phrases remain in each pool, and the commands
+for changing settings. Setting changes last only until changed again or
+the daemon exits. In particular, `auto_accept on` skips confirmation for
+all subsequent ordinary requests while it remains enabled; turn it off
+with another settings phrase when finished.
+
+`-s passphrase` consumes a password phrase and refreshes the daemon's sudo
+ticket, but executes no command. The daemon decrypts the sudo password
+locally and never sends or logs it. The ticket lasts for sudo's configured
+timeout (often five minutes); if `keep_sudo` is on, the daemon refreshes it
+while running. A phrase is spent even if authentication or decryption
+fails; do not retry it.
+
+This does **not** turn on automatic request approval. Ordinary commands
+still need the daemon's `y` approval unless `auto_accept` is on. To work
+unattended, the user must separately provide a settings phrase to turn on
+`auto_accept`; while enabled, ordinary requests are automatically
+approved until it is turned off or the daemon exits. Password and settings
+phrases are distinct lists. Phrase arguments can appear briefly in process
+listings and shell history; quote them and keep those channels private.
+
+If the daemon restarts with password phrases configured, it can start
+without an interactive sudo prompt; `-s passphrase` can authenticate it
+while the user is away. Ordinary requests still follow the normal approval
+flow unless `auto_accept` is on. GnuPG is needed to generate both phrase
+pools and to use password phrases; ordinary requests and settings phrases
+do not depend on it.
 
 ## Daemon window keys (no Enter needed)
 
@@ -101,10 +166,12 @@ Letters combine (`-up`). A leading `-p` forces literal treatment:
 | `a` | toggle auto-accept on/off                                     |
 | `k` | toggle keep-sudo (stay authenticated) on/off                  |
 | `s` | show current settings                                         |
+| `g` | generate/re-generate settings and password phrase lists       |
 | `h` | show the reminder                                             |
 
-The same keys work during an `Allow?` prompt (toggle/show, then ask
-again). While `sudo` reads a password, key grabbing pauses.
+`a`, `k`, and `s` also work during an `Allow?` prompt (toggle/show, then
+ask again). Press `g` while the daemon is idle, not during a request.
+While `sudo` reads a password, key grabbing pauses.
 
 ## Config
 
@@ -122,10 +189,19 @@ first run, missing keys filled in, path shown in the daemon window.
 | `audit_command/env/stdin/exit` | `true` | what gets logged (stdin capped at 64 KiB)   |
 | `audit_stdout/stderr` | `false` | log output (1 MiB cap; off to keep the log small) |
 
+The generated phrase metadata and encrypted password are kept in
+`~/.config/sudo-request/config.json` (or `$XDG_CONFIG_HOME`). The daemon
+creates the directory with mode `0700` and writes the file atomically with
+mode `0600`. Password ciphertext is produced by GnuPG using AES-256; the
+phrase lists themselves are not persisted in plaintext.
+
 Denied and failed-auth requests are logged too (no exit code).
-Toggles (`a`/`k`) are never written back — restart restores config
-values; edit the JSON (or delete it for a fresh first-run setup) to
-change them permanently.
+Successful phrase-authorized `-s set` changes are also written to the
+configured audit log, including the setting and new value but never the
+phrase itself.
+Runtime toggles and `-s set` changes are never written back — restart
+restores config values; edit the JSON (or delete it for a fresh first-run
+setup) to change them permanently.
 
 Environment passes through **except** known hijack vectors (`LD_*` /
 `DYLD_*`, shell-init, locale-path and interpreter-library vars,
@@ -141,11 +217,11 @@ python3 -m unittest discover -s tests -v
 ```
 
 Never touches your real daemon, config, or sudo. Uses
-**`tests/fixtures/fake-sudo`** (a `sudo` double, incl. a password mode
-proving the daemon never steals sudo's keystrokes) and **fake
+**`tests/fixtures/fake-sudo`**, **`tests/fixtures/fake-gpg`**, and **fake
 terminals** (`test_console_pty.py` drives the console through a `pty`
-pair). Timeouts plus per-test teardown mean failures report instead of
-hanging.
+pair). Tests cover one-use phrase consumption, status reads, and the
+special password path. Timeouts plus per-test teardown mean failures
+report instead of hanging.
 
 | File                    | What it covers                                              |
 | ----------------------- | ----------------------------------------------------------- |
@@ -153,3 +229,37 @@ hanging.
 | `test_config_env.py`    | config defaults/populate, env blacklist, terminal, first-run |
 | `test_console_pty.py`   | instant keys, answers, ESC swallowing, draining             |
 | `test_integration.py`   | live daemon+client: stdio, exit codes, audit log, deny paths |
+
+## Agent installation permissions
+
+For a deployed copy that an agent running as your user must not be able
+to edit, install the executable in a root-owned system directory:
+
+```sh
+sudo install -o root -g root -m 0755 ./sudo-request \
+  /usr/local/bin/sudo-request
+```
+
+For an existing installation, the equivalent is:
+
+```sh
+sudo chown root:root /usr/local/bin/sudo-request
+sudo chmod 0755 /usr/local/bin/sudo-request
+```
+
+With root ownership, mode `0755` lets users read and execute the program
+but only root can change it. Keep parent directories root-owned and not
+writable by regular users too. This protects the installed program, not a
+user-owned checkout elsewhere on `PATH`.
+
+Do **not** make the user config root-owned or read-only: the user-run
+daemon must update it when one-time phrases are consumed or regenerated.
+Its `0700` directory and `0600` file permissions protect it from other
+unprivileged accounts; root can still read or change them. A process
+running as the same user can also change user-owned files regardless of a
+read-only mode bit. Root-owning the executable protects its code only; it
+does **not** isolate the daemon from an agent running under the same UID.
+Such an agent can edit the user config (including `auto_accept`), stop the
+daemon, or restart it with altered settings. If the agent is not trusted
+with those powers, run it under a separate OS account or another isolation
+boundary; root-owned executable permissions alone are not sufficient.

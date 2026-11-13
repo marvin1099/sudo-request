@@ -55,6 +55,21 @@ class ConfigTest(unittest.TestCase):
             saved = json.load(fh)
         self.assertIs(saved["keep_sudo"], True)
 
+    def test_config_file_is_private(self):
+        self.assertTrue(mod.save_config({"secret": "test"}))
+        self.assertEqual(os.stat(self.cfgfile()).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.dirname(self.cfgfile())).st_mode &
+                         0o777, 0o700)
+
+    def test_phrase_generation_and_hashing(self):
+        phrase = mod.generate_phrase()
+        words = phrase.split()
+        self.assertEqual(len(words), mod.PHRASE_WORD_COUNT)
+        self.assertTrue(set(words) <= set(mod.PHRASE_WORDS))
+        record = mod._new_phrase_record(phrase)
+        self.assertTrue(mod._phrase_record_matches(record, phrase.upper()))
+        self.assertFalse(mod._phrase_record_matches(record, "not the phrase"))
+
     def test_missing_keys_populated_unknowns_kept(self):
         os.makedirs(os.path.dirname(self.cfgfile()), exist_ok=True)
         with open(self.cfgfile(), "w", encoding="utf-8") as fh:

@@ -18,6 +18,7 @@ import types
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(REPO, "sudo-request")
 FIXTURE_SUDO = os.path.join(REPO, "tests", "fixtures", "fake-sudo")
+FIXTURE_GPG = os.path.join(REPO, "tests", "fixtures", "fake-gpg")
 
 
 def load_script():
@@ -39,6 +40,8 @@ def make_env(tmp, extra=None):
     os.makedirs(bindir)
     shutil.copy(FIXTURE_SUDO, os.path.join(bindir, "sudo"))
     os.chmod(os.path.join(bindir, "sudo"), 0o755)
+    shutil.copy(FIXTURE_GPG, os.path.join(bindir, "gpg"))
+    os.chmod(os.path.join(bindir, "gpg"), 0o755)
     env = dict(os.environ)
     env["XDG_RUNTIME_DIR"] = rt
     env["XDG_CONFIG_HOME"] = cfg

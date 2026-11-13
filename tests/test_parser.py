@@ -33,6 +33,27 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(mod.parse_cli(["-pu", "echo", "x"]),
                          ("run", True, ["echo", "x"]))
 
+    def test_special_mode(self):
+        self.assertEqual(mod.parse_cli(["-s", "pull"]),
+                         ("special", False, ["pull"]))
+        self.assertEqual(mod.parse_special_cli(["pull"]), {"op": "pull"})
+        self.assertEqual(
+            mod.parse_special_cli(
+                ["set", "auto_accept", "ON", "maple quiet river"]),
+            {"op": "set", "setting": "auto_accept", "value": "on",
+             "phrase": "maple quiet river"})
+        self.assertEqual(
+            mod.parse_special_cli(["passphrase", "seed phrase"]),
+            {"op": "passphrase", "phrase": "seed phrase"})
+
+    def test_special_mode_rejects_bad_shapes(self):
+        for args in ([], ["pull", "extra"], ["set", "auto_accept", "yes", "x"],
+                     ["set", "terminal", "on", "x"],
+                     ["passphrase", "phrase", "echo", "bad"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit) as ctx:
+                mod.parse_special_cli(args)
+            self.assertEqual(ctx.exception.code, 1)
+
     def test_lone_dash_is_command(self):
         self.assertEqual(mod.parse_cli(["-"]), ("run", False, ["-"]))
 

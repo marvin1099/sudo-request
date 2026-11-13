@@ -1,0 +1,4 @@
+#!/bin/sh
+# Test double for GnuPG. The special-password integration test stores a
+# dummy ciphertext and expects this to yield its fixed fake sudo password.
+printf 'secret'

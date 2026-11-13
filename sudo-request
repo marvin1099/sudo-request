@@ -15,9 +15,13 @@ automatically); all daemon settings live in the JSON config file.
 from __future__ import annotations
 
 import atexit
+import base64
+import hashlib
+import hmac
 import json
 import os
 import queue
+import secrets
 import select
 import shutil
 import signal
@@ -25,6 +29,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -35,6 +40,40 @@ from typing import NoReturn
 
 VERSION = "0.3.0"
 PROTOCOL_HELLO = b"sudo-request/1"
+SPECIAL_MODE = 2
+PHRASE_WORD_COUNT = 12
+PHRASE_POOL_SIZE = 10
+PHRASE_HASH_ROUNDS = 200_000
+
+# A fixed, easy-to-read word list keeps phrase generation self-contained
+# and reproducible without an extra package or locale-dependent dictionary.
+PHRASE_WORDS = tuple("""
+acorn amber anchor apple apricot arch arrow artist atlas autumn avenue
+badger bamboo basin beacon berry birch blossom blue bonfire breeze bridge
+brook bubble bucket cactus candle canyon captain carpet castle cedar cello
+chalk cherry choice circle cloud cobalt comet compass copper coral cotton
+crane creek cricket crystal cumin curious daisy dawn delta denim desert
+diamond dimple dolphin dragon dream drift eagle earth echo elm ember emerald
+engine falcon family feather field fig finch fire fjord flame flower forest
+fossil fox freedom frost galaxy garden garlic gazelle gentle ginger glade
+globe golden goose granite grape grass green guitar harbor harmony hazel
+heron hidden hill honey horizon igloo indigo island ivory ivy jacket jasmine
+jelly jewel journey jungle juniper kettle key kiwi koala lake lantern lemon
+library lilac lily linen lizard lotus lunar magnet maple marble meadow melody
+memory mint mirror mist monarch moon morning moss mountain mouse mulberry
+museum music mustard mystery narwhal nectar night nickel north novel number
+oasis ocean olive orange orbit orchid oregano otter owl palace panda paper
+parrot pasture pebble pepper phoenix piano picnic pine planet plum pocket
+poem polar pond poppy prairie prism pumpkin puzzle quartz rabbit raccoon
+rainbow raven red reef ribbon river robin rocket rose saffron sail salt
+sand sapphire scarlet science sea season secret seed shadow shark shell
+silver simple sky smile snow soap solar sparrow spice spider spirit spring
+spruce square squirrel stable star stone storm story summer sunflower sunset
+swift table talent tangerine temple tender thistle thunder timber toast
+tomato topaz tower travel trumpet tulip tunnel turtle umber uncle valley
+velvet vessel violet walnut water wave whale willow window winter
+wisdom wolf wonder wood yellow yonder yogurt zebra zenith zipper
+""".split())
 
 # Largest accepted frame payload. Chunks on the wire are 64 KiB, so this
 # is generous while still bounding memory use against a rogue peer.
@@ -55,6 +94,8 @@ KILL = 11        # client -> daemon: hard terminate child
 EXIT = 12        # daemon -> client: exit code as ascii digits
 ERROR = 13       # either way: fatal error message
 BYE = 14         # either way: clean disconnect
+SPECIAL_QUERY = 15  # client -> daemon: check support for -s operations
+SPECIAL_READY = 16  # daemon -> client: -s operations supported
 
 # Environment handling: pass everything through EXCEPT known hijack vectors.
 #
@@ -113,6 +154,10 @@ def startup_lock_path() -> str:
 def config_path() -> str:
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     return os.path.join(base, "sudo-request", "config.json")
+
+
+def gpg_home() -> str:
+    return os.path.join(os.path.dirname(config_path()), "gnupg")
 
 
 DEFAULT_CONFIG = {
@@ -188,20 +233,176 @@ def load_config() -> tuple[dict, bool]:
     return cfg, fresh
 
 
-def save_config(cfg: dict) -> None:
-    """Write the config file to disk. Best effort.
+def save_config(cfg: dict) -> bool:
+    """Atomically write the config with owner-only permissions.
 
     Only used for first-run setup and missing-key population; live
     toggles intentionally never save (restart restores config values).
+    One-time phrase use is persisted here before any privileged action so
+    a consumed phrase cannot be replayed after a daemon crash.
     """
     path = config_path()
+    parent = os.path.dirname(path)
+    tmp_path = None
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        os.chmod(parent, 0o700)
+        fd, tmp_path = tempfile.mkstemp(prefix=".config-", dir=parent)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh, indent=2)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+        dir_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        return True
     except OSError as exc:
         print(f"sudo-request: cannot save config: {exc}", file=sys.stderr)
+        return False
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def normalize_phrase(phrase: str) -> str:
+    """Canonical form accepted for generated phrases."""
+    return " ".join(phrase.casefold().split())
+
+
+def read_masked_password(prompt: str) -> str:
+    """Read a TTY password, displaying one asterisk per printable char."""
+    try:
+        fd = sys.stdin.fileno()
+        if not sys.stdin.isatty():
+            raise OSError("password input requires a terminal")
+        original = termios.tcgetattr(fd)
+    except (OSError, ValueError, AttributeError, termios.error) as exc:
+        raise OSError(f"cannot configure password input: {exc}") from exc
+
+    masked = original.copy()
+    masked[6] = original[6][:]
+    masked[3] &= ~(termios.ECHO | termios.ICANON)
+    masked[6][termios.VMIN] = 1
+    masked[6][termios.VTIME] = 0
+    termios.tcsetattr(fd, termios.TCSADRAIN, masked)
+
+    chars = []
+    try:
+        sys.stderr.write(prompt)
+        sys.stderr.flush()
+        while True:
+            char = sys.stdin.read(1)
+            if char == "":
+                raise EOFError
+            if char in ("\r", "\n"):
+                return "".join(chars)
+            if char in ("\x7f", "\b"):
+                if chars:
+                    chars.pop()
+                    sys.stderr.write("\b \b")
+                    sys.stderr.flush()
+                continue
+            if char == "\x04":
+                raise EOFError
+            if char.isprintable():
+                chars.append(char)
+                sys.stderr.write("*")
+                sys.stderr.flush()
+    finally:
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, original)
+        finally:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+
+
+def generate_phrase() -> str:
+    """Generate a seed-like one-use phrase with about 96 bits of entropy."""
+    return " ".join(secrets.choice(PHRASE_WORDS)
+                    for _ in range(PHRASE_WORD_COUNT))
+
+
+def _phrase_verifier(phrase: str, salt: bytes) -> bytes:
+    return hashlib.pbkdf2_hmac(
+        "sha256", normalize_phrase(phrase).encode("utf-8"), salt,
+        PHRASE_HASH_ROUNDS)
+
+
+def _new_phrase_record(phrase: str) -> dict:
+    salt = secrets.token_bytes(16)
+    verifier = _phrase_verifier(phrase, salt)
+    return {
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "verifier": base64.b64encode(verifier).decode("ascii"),
+    }
+
+
+def _phrase_record_matches(record: dict, phrase: str) -> bool:
+    try:
+        salt = base64.b64decode(record["salt"], validate=True)
+        expected = base64.b64decode(record["verifier"], validate=True)
+    except (KeyError, TypeError, ValueError):
+        return False
+    if len(salt) != 16 or len(expected) != 32:
+        return False
+    actual = _phrase_verifier(phrase, salt)
+    return hmac.compare_digest(actual, expected)
+
+
+def _gpg_crypt(data: bytes, phrase: str, decrypt: bool = False) -> bytes:
+    """Encrypt/decrypt with GnuPG AES-256; never put the phrase in argv."""
+    executable = shutil.which("gpg")
+    if executable is None:
+        raise RuntimeError("gpg is required for one-time password phrases")
+    home = gpg_home()
+    os.makedirs(home, mode=0o700, exist_ok=True)
+    os.chmod(home, 0o700)
+
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, normalize_phrase(phrase).encode("utf-8") + b"\n")
+    finally:
+        os.close(write_fd)
+    args = [
+        executable, "--no-options", "--homedir", home, "--batch", "--yes",
+        "--quiet", "--no-tty", "--pinentry-mode", "loopback",
+        "--passphrase-fd", str(read_fd),
+    ]
+    if decrypt:
+        args.extend(("--decrypt", "--output", "-"))
+    else:
+        args.extend(("--symmetric", "--cipher-algo", "AES256",
+                     "--output", "-"))
+    try:
+        result = subprocess.run(
+            args, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            pass_fds=(read_fd,), timeout=30,
+            env={"PATH": os.path.dirname(executable),
+                 "HOME": os.path.expanduser("~"), "LC_ALL": "C"})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"gpg operation failed: {exc}") from exc
+    finally:
+        os.close(read_fd)
+    if result.returncode != 0:
+        raise RuntimeError("gpg could not process the protected password")
+    return result.stdout
+
+
+def _gpg_encrypt(data: bytes, phrase: str) -> bytes:
+    return _gpg_crypt(data, phrase)
+
+
+def _gpg_decrypt(data: bytes, phrase: str) -> bytes:
+    return _gpg_crypt(data, phrase, decrypt=True)
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +484,77 @@ def decode_request(payload: bytes) -> tuple[int, list[str], str,
         env.append((env_blobs[i].decode("utf-8", "surrogateescape"),
                     env_blobs[i + 1].decode("utf-8", "surrogateescape")))
     return mode, argv, cwd, env
+
+
+def encode_special_request(op: str, cwd: str,
+                           env: list[tuple[str, str]], *, phrase: str = "",
+                           setting: str = "", value: str = "",
+                           argv: list[str] | None = None) -> bytes:
+    """Encode a special control request without exposing secrets in logs."""
+    payload = encode_request(SPECIAL_MODE, [], cwd, env)
+    payload += _enc_blob(op.encode("ascii"))
+    payload += _enc_blob(phrase.encode("utf-8"))
+    payload += _enc_blob(setting.encode("ascii"))
+    payload += _enc_blob(value.encode("ascii"))
+    payload += _enc_list([
+        arg.encode("utf-8", "surrogateescape") for arg in (argv or [])])
+    return payload
+
+
+def decode_special_request(payload: bytes) -> dict:
+    """Decode and validate the extension after a normal request envelope."""
+    mode, argv, cwd, env = decode_request(payload)
+    if mode != SPECIAL_MODE or argv:
+        raise ValueError("invalid special request envelope")
+
+    def take_blob(off: int) -> tuple[bytes, int]:
+        if off + 4 > len(payload):
+            raise ValueError("truncated special request")
+        length = _u32(payload, off)
+        start = off + 4
+        end = start + length
+        if end > len(payload):
+            raise ValueError("truncated special request field")
+        return payload[start:end], end
+
+    def take_list(off: int) -> tuple[list[bytes], int]:
+        if off + 4 > len(payload):
+            raise ValueError("truncated special request list")
+        count = _u32(payload, off)
+        off += 4
+        if count > 4096:
+            raise ValueError("too many special request arguments")
+        items = []
+        for _ in range(count):
+            item, off = take_blob(off)
+            items.append(item)
+        return items, off
+
+    off = 1
+    _base_argv, off = take_list(off)
+    _cwd, off = take_blob(off)
+    _env, off = take_list(off)
+    op, off = take_blob(off)
+    phrase, off = take_blob(off)
+    setting, off = take_blob(off)
+    value, off = take_blob(off)
+    command, off = take_list(off)
+    if off != len(payload):
+        raise ValueError("extra data in special request")
+    try:
+        decoded = {
+            "op": op.decode("ascii"),
+            "phrase": phrase.decode("utf-8"),
+            "setting": setting.decode("ascii"),
+            "value": value.decode("ascii"),
+            "argv": [arg.decode("utf-8", "surrogateescape")
+                     for arg in command],
+            "cwd": cwd,
+            "env": env,
+        }
+    except UnicodeDecodeError as exc:
+        raise ValueError("invalid special request text") from exc
+    return decoded
 
 
 def peer_uid(sock: socket.socket) -> int | None:
@@ -504,6 +776,9 @@ class Console:
         self._input_paused = threading.Event()
         # True once the terminal runs in cbreak mode (instant keypresses).
         self._instant = False
+        self._stdin_fd: int | None = None
+        self._orig_termios = None
+        self._termios_registered = False
         self._stop = threading.Event()
         self._thread = None
 
@@ -571,8 +846,28 @@ class Console:
             tty.setcbreak(fd)
         except (OSError, ValueError, termios.error):
             return False
-        atexit.register(self._restore_termios, fd, orig)
+        self._stdin_fd = fd
+        self._orig_termios = orig
+        if not self._termios_registered:
+            atexit.register(self._restore_termios, fd, orig)
+            self._termios_registered = True
         return True
+
+    @contextmanager
+    def interactive_prompt(self):
+        """Temporarily return the daemon terminal to normal line mode."""
+        self._input_paused.set()
+        if self._instant and self._stdin_fd is not None:
+            self._restore_termios(self._stdin_fd, self._orig_termios)
+        try:
+            yield
+        finally:
+            if self._instant and self._stdin_fd is not None:
+                try:
+                    tty.setcbreak(self._stdin_fd)
+                except (OSError, ValueError, termios.error):
+                    pass
+            self._input_paused.clear()
 
     @staticmethod
     def _restore_termios(fd: int, attrs) -> None:
@@ -585,11 +880,12 @@ class Console:
         if self._instant:
             self.say("Press single keys (no Enter needed): 'a' toggle "
                      "auto-accept, 'k' toggle keep-sudo, 's' show settings, "
-                     "'h' for help.")
+                     "'g' generate one-time phrases, 'h' for help.")
         else:
             self.say("Type 'a' + Enter to toggle auto-accept, "
                      "'k' + Enter to toggle keep-sudo, 's' + Enter for "
-                     "settings, 'h' + Enter for help.")
+                     "settings, 'g' + Enter to generate one-time phrases, "
+                     "'h' + Enter for help.")
         while not self._stop.is_set():
             if self._input_paused.is_set():
                 # sudo may be reading a password; don't touch stdin.
@@ -680,9 +976,14 @@ class Console:
             self.daemon.toggle_keep_sudo()
         elif cmd == "s":
             self.daemon.show_settings()
+        elif cmd == "g":
+            with self.prompt_lock:
+                with self.interactive_prompt():
+                    self.daemon.generate_passphrases()
         elif cmd in ("h", "?"):
             self.say("keys (no Enter): a = toggle auto-accept | "
-                     "k = toggle keep-sudo | s = show settings | h = help")
+                     "k = toggle keep-sudo | s = show settings | "
+                     "g = generate one-time phrases | h = help")
         elif ch < " " or ch == "\x7f":
             pass  # stray control key; ignore quietly
         else:
@@ -696,9 +997,14 @@ class Console:
             self.daemon.toggle_keep_sudo()
         elif cmd in ("s", "status"):
             self.daemon.show_settings()
+        elif cmd in ("g", "generate"):
+            with self.prompt_lock:
+                with self.interactive_prompt():
+                    self.daemon.generate_passphrases()
         elif cmd in ("h", "help", "?"):
             self.say("commands: a = toggle auto-accept | "
-                     "k = toggle keep-sudo | s = show settings | h = help")
+                     "k = toggle keep-sudo | s = show settings | "
+                     "g = generate one-time phrases | h = help")
         elif cmd != "":
             self.say(f"unknown command {text!r} "
                      "(try 'a', 'k' or 'h')")
@@ -740,6 +1046,9 @@ class Console:
     def authenticate(self, rid: str) -> bool:
         """Ensure sudo would succeed. Prompts for password if needed."""
         if self.daemon.sudo_valid_nocheck():
+            if self.daemon.keep_sudo:
+                with self.daemon._settings_lock:
+                    self.daemon._start_keepalive_locked()
             return True
         self.say(f"[{rid}] [sudo] authenticating "
                  "(password prompt below if needed)...")
@@ -748,6 +1057,22 @@ class Console:
                 result = subprocess.run(["sudo", "-v"])
         except OSError as exc:
             self.say(f"[{rid}] sudo not available: {exc}")
+            return False
+        if result.returncode == 0 and self.daemon.keep_sudo:
+            with self.daemon._settings_lock:
+                self.daemon._start_keepalive_locked()
+        return result.returncode == 0
+
+    def authenticate_with_password(self, rid: str, password: bytes) -> bool:
+        """Refresh the daemon's sudo ticket using an already-unlocked code."""
+        self.say(f"[{rid}] authenticating with one-time password phrase...")
+        try:
+            result = subprocess.run(
+                ["sudo", "-S", "-k", "-v"], input=password + b"\n",
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.say(f"[{rid}] sudo authentication error: {exc}")
             return False
         return result.returncode == 0
 
@@ -824,7 +1149,8 @@ class Daemon:
             want = not self.keep_sudo
         self.set_keep_sudo(want)
 
-    def set_keep_sudo(self, want: bool) -> None:
+    def set_keep_sudo(self, want: bool,
+                      interactive: bool = True) -> bool:
         # Runtime only, deliberately never saved: a restart restores the
         # config values. Permanent changes require editing the JSON (or
         # deleting it for a fresh first-run setup).
@@ -832,25 +1158,33 @@ class Daemon:
             if want == self.keep_sudo:
                 self.console.say(
                     f"[settings] keep-sudo={on_off(self.keep_sudo)}")
-                return
+                return True
             if want:
-                self.console.say("[sudo] authenticating...")
-                try:
-                    with self.console.input_suspended():
-                        result = subprocess.run(["sudo", "-v"])
-                except OSError as exc:
-                    self.console.say(f"sudo not available: {exc}")
-                    return
-                if result.returncode != 0:
-                    self.console.say("[settings] keep-sudo failed: "
-                                     "authentication failed")
-                    return
+                if not interactive and not self.sudo_valid_nocheck():
+                    self.console.say(
+                        "[settings] keep-sudo cannot be enabled remotely "
+                        "until sudo is authenticated")
+                    return False
+                if interactive:
+                    self.console.say("[sudo] authenticating...")
+                if interactive:
+                    try:
+                        with self.console.input_suspended():
+                            result = subprocess.run(["sudo", "-v"])
+                    except OSError as exc:
+                        self.console.say(f"sudo not available: {exc}")
+                        return False
+                    if result.returncode != 0:
+                        self.console.say("[settings] keep-sudo failed: "
+                                         "authentication failed")
+                        return False
                 self.keep_sudo = True
                 self._start_keepalive_locked()
             else:
                 self.keep_sudo = False
                 self._stop_keepalive_locked()
         self.console.say(f"[settings] keep-sudo={on_off(self.keep_sudo)}")
+        return True
 
     # -- keepalive ---------------------------------------------------
     def _start_keepalive_locked(self) -> None:
@@ -867,6 +1201,12 @@ class Daemon:
     def _keepalive_loop(self) -> None:
         while not self._keepalive_stop.wait(self.keepalive_interval):
             if not self.sudo_valid_nocheck():
+                if self._has_phrase_records("password_phrases"):
+                    self.console.say(
+                        "[keepalive] timestamp expired; use a one-time "
+                        "password phrase with `sudo-request -s passphrase` to "
+                        "authenticate")
+                    continue
                 self.console.say("[keepalive] timestamp expired; "
                                  "re-authenticating")
                 try:
@@ -890,6 +1230,159 @@ class Daemon:
         except OSError:
             return False
         return result.returncode == 0
+
+    # -- one-time phrase access -------------------------------------
+    def _access_data(self) -> dict:
+        data = self.cfg.get("special_access", {})
+        return data if isinstance(data, dict) else {}
+
+    def _has_phrase_records(self, pool: str) -> bool:
+        with self._settings_lock:
+            records = self._access_data().get(pool, [])
+            return isinstance(records, list) and bool(records)
+
+    def _consume_phrase(self, pool: str, phrase: str) -> dict | None:
+        """Persist removal before returning a matching one-use code."""
+        if not phrase or len(phrase) > 512:
+            return None
+        with self._settings_lock:
+            access = self._access_data()
+            records = access.get(pool, [])
+            if not isinstance(records, list):
+                return None
+            match = None
+            for index, record in enumerate(records):
+                if isinstance(record, dict) and _phrase_record_matches(
+                        record, phrase):
+                    match = index
+                    break
+            if match is None:
+                return None
+
+            updated_access = dict(access)
+            updated_access[pool] = records[:match] + records[match + 1:]
+            updated_cfg = dict(self.cfg)
+            updated_cfg["special_access"] = updated_access
+            if not save_config(updated_cfg):
+                return None
+            self.cfg["special_access"] = updated_access
+            return records[match]
+
+    def generate_passphrases(self) -> None:
+        """Generate separate one-use settings and password phrase pools."""
+        if not sys.stdin.isatty():
+            self.console.say(
+                "[special] phrase setup requires the daemon terminal to be "
+                "interactive")
+            return
+        if shutil.which("gpg") is None:
+            self.console.say("[special] gpg is required to protect the "
+                             "saved sudo password")
+            return
+
+        with self._settings_lock:
+            access = dict(self._access_data())
+        if access.get("settings_phrases") or access.get("password_phrases"):
+            try:
+                answer = input(
+                    "This replaces all remaining phrases. Type REPLACE to "
+                    "continue: ")
+            except EOFError:
+                answer = ""
+            if answer.strip() != "REPLACE":
+                self.console.say("[special] phrase setup cancelled")
+                return
+
+        try:
+            password = read_masked_password(
+                "Sudo password to encrypt for one-time use: ")
+            confirm = read_masked_password("Re-enter sudo password: ")
+        except (EOFError, OSError) as exc:
+            self.console.say(f"[special] could not read password: {exc}")
+            return
+        if not password or password != confirm:
+            self.console.say("[special] passwords were empty or did not "
+                             "match; no phrases were generated")
+            return
+        password_bytes = bytearray(password.encode("utf-8"))
+        del password, confirm
+        if len(password_bytes) > 4096:
+            for i in range(len(password_bytes)):
+                password_bytes[i] = 0
+            self.console.say("[special] password is too long")
+            return
+
+        try:
+            checked = subprocess.run(
+                ["sudo", "-S", "-k", "-v"],
+                input=bytes(password_bytes) + b"\n",
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            checked = None
+            self.console.say(f"[special] could not verify sudo password: "
+                             f"{exc}")
+        if checked is None or checked.returncode != 0:
+            for i in range(len(password_bytes)):
+                password_bytes[i] = 0
+            if checked is not None:
+                self.console.say("[special] sudo rejected that password; "
+                                 "no phrases were generated")
+            return
+
+        settings_phrases = [generate_phrase()
+                            for _ in range(PHRASE_POOL_SIZE)]
+        password_phrases = [generate_phrase()
+                            for _ in range(PHRASE_POOL_SIZE)]
+        try:
+            settings_records = [
+                _new_phrase_record(phrase) for phrase in settings_phrases]
+            password_records = []
+            password_blob = bytes(password_bytes)
+            for phrase in password_phrases:
+                record = _new_phrase_record(phrase)
+                encrypted = _gpg_encrypt(password_blob, phrase)
+                record["encrypted_password"] = base64.b64encode(
+                    encrypted).decode("ascii")
+                password_records.append(record)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.console.say(f"[special] could not protect the password: "
+                             f"{exc}")
+            return
+        finally:
+            for i in range(len(password_bytes)):
+                password_bytes[i] = 0
+
+        new_access = {
+            "settings_phrases": settings_records,
+            "password_phrases": password_records,
+        }
+        with self._settings_lock:
+            updated_cfg = dict(self.cfg)
+            updated_cfg["special_access"] = new_access
+            if not save_config(updated_cfg):
+                self.console.say("[special] unable to save phrase lists; "
+                                 "no phrases were displayed")
+                return
+            self.cfg["special_access"] = new_access
+
+        if self.keep_sudo:
+            with self._settings_lock:
+                self._start_keepalive_locked()
+
+        self.console.say("")
+        self.console.say("Settings phrases (each authorizes one setting "
+                         "change; keep this list private):")
+        for index, phrase in enumerate(settings_phrases, 1):
+            self.console.say(f"  {index:02d}. {phrase}")
+        self.console.say("")
+        self.console.say("Password phrases (each refreshes the daemon's "
+                         "sudo ticket once; no command is run):")
+        for index, phrase in enumerate(password_phrases, 1):
+            self.console.say(f"  {index:02d}. {phrase}")
+        self.console.say("[special] save these phrases now; they cannot be "
+                         "shown again. Press 'g' to replace the remaining "
+                         "phrases later.")
 
     def first_run_setup(self) -> None:
         """Ask for initial settings when no config existed yet.
@@ -973,24 +1466,17 @@ class Daemon:
                 self.first_run_setup()
 
             if self.keep_sudo:
-                self.console.say("[sudo] authenticating...")
-                try:
-                    with self.console.input_suspended():
-                        result = subprocess.run(["sudo", "-v"])
-                except OSError as exc:
-                    print(f"sudo-request: sudo not available: {exc}",
-                          file=sys.stderr)
-                    server.close()
-                    self._cleanup()
-                    return 1
-                if result.returncode != 0:
-                    print("sudo-request: initial sudo authentication failed",
-                          file=sys.stderr)
-                    server.close()
-                    self._cleanup()
-                    return 1
-                with self._settings_lock:
-                    self._start_keepalive_locked()
+                if self.sudo_valid_nocheck():
+                    with self._settings_lock:
+                        self._start_keepalive_locked()
+                elif self._has_phrase_records("password_phrases"):
+                    self.console.say(
+                        "[sudo] password phrases configured; waiting for "
+                        "a one-time phrase to authenticate")
+                else:
+                    self.console.say(
+                        "[sudo] authentication deferred until the first "
+                        "request")
 
             self._announce_settings()
             self.console.say("Daemon ready.")
@@ -1071,6 +1557,169 @@ class Daemon:
                 self._audit_warned = True
                 self.console.say(f"[audit] cannot write {path}: {exc}")
 
+    def _special_reply(self, conn: socket.socket, message: str,
+                       code: int = 0) -> None:
+        try:
+            if code:
+                send_frame(conn, ERROR, message.encode("utf-8")[:1000])
+            else:
+                send_frame(conn, STDOUT_DATA, message.encode("utf-8"))
+                send_frame(conn, EXIT, b"0")
+                send_frame(conn, BYE)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _pool_count(access: dict, name: str) -> int:
+        records = access.get(name, [])
+        return len(records) if isinstance(records, list) else 0
+
+    def _handle_special_control(self, conn: socket.socket, rid: str,
+                                 uid: int | None, request: dict) -> None:
+        """Handle phrase-free status and phrase-protected setting updates."""
+        op = request["op"]
+        if op == "pull":
+            with self._settings_lock:
+                access = self._access_data()
+                state = {
+                    "auto_accept": self.auto_accept,
+                    "keep_sudo": self.keep_sudo,
+                    "settings_phrases_remaining": self._pool_count(
+                        access, "settings_phrases"),
+                    "password_phrases_remaining": self._pool_count(
+                        access, "password_phrases"),
+                }
+            state["help"] = [
+                "Settings changes require a one-use settings phrase.",
+                "A password phrase refreshes the daemon's sudo ticket and "
+                "runs no command.",
+                "The ticket lasts for sudo's normal timeout unless "
+                "keep_sudo is on.",
+                "Normal requests still require approval unless auto_accept "
+                "is on.",
+                "To generate or replace both phrase lists, press 'g' in "
+                "the daemon terminal.",
+                "Use: sudo-request -s set auto_accept on \"<settings phrase>\" "
+                "(or use off instead of on).",
+                "Use: sudo-request -s set keep_sudo on \"<settings phrase>\" "
+                "(or use off instead of on).",
+                "Use: sudo-request -s passphrase \"<password phrase>\" "
+                "(refreshes sudo; runs no command).",
+            ]
+            self._special_reply(conn, json.dumps(state, indent=2) + "\n")
+            return
+
+        if op != "set":
+            self._special_reply(conn, "unknown special operation", 1)
+            return
+        setting = request["setting"]
+        if setting not in ("auto_accept", "keep_sudo"):
+            self._special_reply(conn, "setting must be auto_accept or "
+                                "keep_sudo", 1)
+            return
+        if request["value"] not in ("on", "off"):
+            self._special_reply(conn, "setting value must be on or off", 1)
+            return
+
+        with self.console.prompt_lock:
+            record = self._consume_phrase(
+                "settings_phrases", request["phrase"])
+            if record is None:
+                self._special_reply(
+                    conn, "settings phrase is invalid, already used, or "
+                    "could not be safely consumed; generate phrases with 'g' "
+                    "in the daemon terminal", 1)
+                return
+
+            want = request["value"] == "on"
+            if setting == "auto_accept":
+                with self._settings_lock:
+                    self.auto_accept = want
+                self.console.say(
+                    f"[settings] auto-accept={on_off(want)} "
+                    "(one-time phrase)")
+                changed = True
+            else:
+                changed = self.set_keep_sudo(want, interactive=False)
+            if not changed:
+                self._special_reply(
+                    conn, "setting was not changed; this phrase is spent. "
+                    "To enable keep_sudo remotely, authenticate with a "
+                    "password phrase first", 1)
+                return
+
+            self.console.audit(rid, f"SPECIAL SET {setting}={on_off(want)}")
+            self.audit_event({
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "id": rid,
+                "uid": uid if uid is not None else os.getuid(),
+                "mode": "settings",
+                "operation": "set",
+                "setting": setting,
+                "value": on_off(want),
+                "decision": "changed",
+            })
+            self._special_reply(
+                conn, f"{setting}={on_off(want)} (runtime only)\n")
+
+    def _special_password(self, request: dict) -> bytearray | None:
+        """Consume a password phrase and decrypt its one-use credential."""
+        record = self._consume_phrase(
+            "password_phrases", request["phrase"])
+        if record is None:
+            return None
+        try:
+            encrypted = base64.b64decode(
+                record["encrypted_password"], validate=True)
+            password = _gpg_decrypt(encrypted, request["phrase"])
+        except (KeyError, TypeError, ValueError, RuntimeError, OSError):
+            return None
+        if not password or len(password) > 4096:
+            return None
+        return bytearray(password)
+
+    def _handle_special_passphrase(self, conn: socket.socket, rid: str,
+                                   uid: int | None, request: dict) -> None:
+        """Consume a password phrase to refresh sudo; run no command."""
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "id": rid,
+            "uid": uid if uid is not None else os.getuid(),
+            "mode": "sudo-unlock",
+        }
+        with self.console.prompt_lock:
+            password = self._special_password(request)
+            if password is None:
+                self.console.audit(rid, "ONE-TIME PASSWORD PHRASE FAILED")
+                entry["decision"] = "one-time-phrase-failed"
+                self.audit_event(entry)
+                self._special_reply(
+                    conn, "password phrase is invalid, already used, or "
+                    "could not unlock the saved password", 1)
+                return
+            try:
+                authenticated = self.console.authenticate_with_password(
+                    rid, bytes(password))
+            finally:
+                for i in range(len(password)):
+                    password[i] = 0
+            if not authenticated:
+                self.console.audit(rid, "ONE-TIME AUTH FAILED")
+                entry["decision"] = "one-time-auth-failed"
+                self.audit_event(entry)
+                self._special_reply(
+                    conn, "saved sudo password was rejected; that phrase "
+                    "is spent", 1)
+                return
+            if self.keep_sudo:
+                with self._settings_lock:
+                    self._start_keepalive_locked()
+            self.console.audit(rid, "SUDO UNLOCKED; NO COMMAND RUN")
+            entry["decision"] = "password-phrase-unlocked"
+            self.audit_event(entry)
+            self._special_reply(
+                conn, "sudo timestamp refreshed; no command was run\n")
+
     # -- per-request worker ------------------------------------------
     def handle_connection(self, conn: socket.socket) -> None:
         try:
@@ -1084,12 +1733,16 @@ class Daemon:
 
             hello_ok = False
             request = None
+            request_payload = None
             try:
                 while request is None:
                     typ, data = recv_frame(conn)
                     if typ == HELLO:
                         hello_ok = (data == PROTOCOL_HELLO)
+                    elif typ == SPECIAL_QUERY and hello_ok:
+                        send_frame(conn, SPECIAL_READY, b"1")
                     elif typ == REQUEST and hello_ok:
+                        request_payload = data
                         request = decode_request(data)
                     elif typ == BYE:
                         return
@@ -1113,6 +1766,18 @@ class Daemon:
             threading.current_thread().name = f"worker-{rid_str}"
 
             mode, argv, cwd, env_list = request
+            if mode == SPECIAL_MODE:
+                special_request = decode_special_request(request_payload)
+                if special_request["op"] in ("pull", "set"):
+                    self._handle_special_control(
+                        conn, rid_str, uid, special_request)
+                    return
+                if special_request["op"] == "passphrase":
+                    self._handle_special_passphrase(
+                        conn, rid_str, uid, special_request)
+                    return
+                self._special_reply(conn, "unknown special operation", 1)
+                return
             display = " ".join(repr(a) for a in argv)
             if len(display) > 2000:
                 display = display[:2000] + " ..."
@@ -1136,7 +1801,8 @@ class Daemon:
                     entry["decision"] = "auth-failed"
                     self.audit_event(entry)
                     try:
-                        send_frame(conn, ERROR, b"sudo authentication failed")
+                        send_frame(conn, ERROR,
+                                   b"sudo authentication failed")
                     except OSError:
                         pass
                     return
@@ -1448,7 +2114,8 @@ class Daemon:
 # Client
 # ---------------------------------------------------------------------------
 
-def run_client(mode: int, argv: list[str], cfg: dict) -> int:
+def run_client(mode: int, argv: list[str], cfg: dict,
+               special: dict | None = None) -> int:
     """Connect to the daemon and proxy stdio. Returns the remote exit code."""
     try:
         os.makedirs(runtime_dir(), mode=0o700, exist_ok=True)
@@ -1477,8 +2144,38 @@ def run_client(mode: int, argv: list[str], cfg: dict) -> int:
 
     env_list = env_for_child()
     try:
-        payload = encode_request(mode, argv, os.getcwd(), env_list)
+        if special is None:
+            payload = encode_request(mode, argv, os.getcwd(), env_list)
+        else:
+            payload = encode_special_request(
+                special["op"], os.getcwd(), env_list,
+                phrase=special.get("phrase", ""),
+                setting=special.get("setting", ""),
+                value=special.get("value", ""),
+                argv=special.get("argv", []))
         send_frame(sock, HELLO, PROTOCOL_HELLO)
+        if special is not None:
+            # Older daemon windows ignore this optional query. Detect that
+            # before sending a special envelope that they cannot interpret.
+            sock.settimeout(0.75)
+            send_frame(sock, SPECIAL_QUERY)
+            try:
+                typ, data = recv_frame(sock)
+            except (EOFError, OSError, socket.timeout):
+                try:
+                    send_frame(sock, BYE)
+                except OSError:
+                    pass
+                print("sudo-request: restart the daemon window to use -s "
+                      "special access", file=sys.stderr)
+                sock.close()
+                return 1
+            if typ != SPECIAL_READY or data != b"1":
+                print("sudo-request: daemon does not support -s special "
+                      "access; restart the daemon window", file=sys.stderr)
+                sock.close()
+                return 1
+            sock.settimeout(None)
         send_frame(sock, REQUEST, payload)
     except OSError as exc:
         print(f"sudo-request: cannot send request: {exc}", file=sys.stderr)
@@ -1612,9 +2309,23 @@ OPTIONS
                      ensuring a valid sudo timestamp, so COMMAND may call
                      sudo itself without prompting
   -p                 pass everything after this point to the command
-                     verbatim (for commands starting with '-')
+                      verbatim (for commands starting with '-')
+  -s                 use one-time special access (see forms below)
   -h                 show this help and exit
   -v                 print version and exit
+
+SPECIAL ACCESS (phrases are generated by pressing 'g' in the daemon window)
+  sudo-request -s pull
+      Print current settings and phrase-pool status; no phrase required.
+  sudo-request -s set auto_accept on|off SETTINGS-PHRASE
+  sudo-request -s set keep_sudo on|off SETTINGS-PHRASE
+      Each settings phrase authorizes one runtime-only change.
+  sudo-request -s passphrase PASSWORD-PHRASE
+      Refresh the daemon's sudo ticket; this runs no command.
+
+Quote phrases containing spaces. They are one-use secrets; do not put them
+in shared logs or give them to an agent unless you intend to authorize the
+corresponding action. 'g' setup requires gpg and an interactive daemon TTY.
 
 Example:
   sudo-request pacman -Syu
@@ -1644,6 +2355,8 @@ def parse_cli(argv: list[str]) -> tuple[str, bool, list[str]]:
         print(USAGE, end="")
         raise SystemExit(1)
     first = argv[0]
+    if first == "-s":
+        return "special", False, list(argv[1:])
     if first == _DAEMON_TOKEN:
         if len(argv) > 1:
             _usage_error(f"{_DAEMON_TOKEN} takes no arguments")
@@ -1678,6 +2391,40 @@ def parse_cli(argv: list[str]) -> tuple[str, bool, list[str]]:
     return "run", delegated, command
 
 
+def parse_special_cli(args: list[str]) -> dict:
+    """Parse the explicit -s pull/set/passphrase forms."""
+    if not args:
+        _usage_error("-s requires pull, set, or passphrase")
+    op = args[0]
+    if op == "pull":
+        if len(args) != 1:
+            _usage_error("-s pull takes no extra arguments")
+        return {"op": "pull"}
+    if op == "set":
+        if len(args) != 4:
+            _usage_error("use: sudo-request -s set SETTING on|off "
+                         "SETTINGS-PHRASE")
+        setting, value, phrase = args[1:]
+        setting = setting.replace("-", "_")
+        value = value.lower()
+        if setting not in ("auto_accept", "keep_sudo"):
+            _usage_error("setting must be auto_accept or keep_sudo")
+        if value not in ("on", "off"):
+            _usage_error("setting value must be on or off")
+        if not phrase.strip():
+            _usage_error("settings phrase cannot be empty")
+        return {"op": "set", "setting": setting,
+                "value": value, "phrase": phrase}
+    if op != "passphrase":
+        _usage_error("-s operation must be pull, set, or passphrase")
+    if len(args) != 2:
+        _usage_error("use: sudo-request -s passphrase PASSWORD-PHRASE")
+    phrase = args[1]
+    if not phrase.strip():
+        _usage_error("password phrase cannot be empty")
+    return {"op": "passphrase", "phrase": phrase}
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else argv
     action, delegated, command = parse_cli(raw)
@@ -1686,6 +2433,10 @@ def main(argv: list[str] | None = None) -> int:
         return Daemon(cfg, first_run=fresh).serve()
 
     cfg, _fresh = load_config()
+
+    if action == "special":
+        special = parse_special_cli(command)
+        return run_client(0, [], cfg, special=special)
 
     mode = 1 if delegated else 0
     return run_client(mode, command, cfg)
