@@ -67,6 +67,12 @@ class ParseTest(unittest.TestCase):
                 mod.parse_cli(argv)
             self.assertEqual(ctx.exception.code, 0)
 
+    def test_help_documents_away_from_device_gate(self):
+        self.assertIn("Use only when the user explicitly says they cannot reach",
+                      mod.USAGE)
+        self.assertIn("Each phrase\nworks once", mod.USAGE)
+        self.assertIn("runs no command and approves no requests", mod.USAGE)
+
     def test_unknown_options_rejected(self):
         for argv in (["-x"], ["-V"], ["-flag-locking-command"],
                      ["--"], ["--version"], ["--foo"]):
