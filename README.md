@@ -20,8 +20,10 @@ sudo-request -u paru -Syu
 ```
 
 Requirements: Linux, Python 3, `sudo`, and a terminal emulator. GnuPG
-(`gpg`) is required to generate phrase lists and to use password phrases;
-ordinary requests, `-s pull`, and `-s set` do not require it.
+(`gpg`) is required to generate the phrase lists and to use password
+phrases. `-s set` still requires a one-time settings phrase, but does not
+itself use GPG; ordinary requests and `-s pull` need neither GPG nor a
+phrase.
 
 ## Download & Install
 
@@ -30,22 +32,27 @@ Releases (Codeberg upstream, GitHub mirror):
 - <https://codeberg.org/marvin1099/sudo-request/releases>
 - <https://github.com/marvin1099/sudo-request/releases>
 
-Quickstart — pull the file straight into `~/.local/bin`:
+Quickstart — install a root-owned executable (recommended for agent use):
 
 ```sh
-mkdir -p ~/.local/bin
-curl -fSL -o ~/.local/bin/sudo-request \
+mkdir -p ~/.cache/sudo-request
+curl -fSL -o ~/.cache/sudo-request/sudo-request \
   https://codeberg.org/marvin1099/sudo-request/releases/download/v0.3.0/sudo-request
-chmod +x ~/.local/bin/sudo-request
+sudo install -o root -g root -m 0755 ~/.cache/sudo-request/sudo-request \
+  /usr/local/bin/sudo-request
+sudo chown root:root /usr/local/bin/sudo-request
+sudo chmod 0755 /usr/local/bin/sudo-request
 ```
 
-Or from source: copy the `sudo-request` file anywhere on your `PATH`
-and make it executable.
+The `install -o/-g/-m` options already set root ownership and mode; the
+explicit `chown`/`chmod` lines make those permissions easy to verify or
+reapply. Keep `/usr/local/bin` and its parent directories root-owned and
+not writable by regular users. A user-local install (for example, under
+`~/.local/bin`) is editable by that user and is not hardened against an
+agent running under the same account.
 
-For an agent-facing installation where the executable must not be editable
-by your regular user, use the root-owned installation described under
-[agent installation permissions](#agent-installation-permissions) instead
-of the user-local quickstart above.
+To install from source, use the same commands with your local
+`sudo-request` file as the `install` source.
 
 ## Skill install (for AI agents)
 
@@ -155,8 +162,9 @@ If the daemon restarts with password phrases configured, it can start
 without an interactive sudo prompt; `-s passphrase` can authenticate it
 while the user is away. Ordinary requests still follow the normal approval
 flow unless `auto_accept` is on. GnuPG is needed to generate both phrase
-pools and to use password phrases; ordinary requests and settings phrases
-do not depend on it.
+pools and to use password phrases. A `-s set` operation still requires a
+one-time settings phrase, but does not use GPG; ordinary requests and
+`-s pull` need neither GPG nor a phrase.
 
 ## Daemon window keys (no Enter needed)
 
