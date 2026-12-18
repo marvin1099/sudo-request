@@ -26,6 +26,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -276,6 +277,49 @@ def save_config(cfg: dict) -> bool:
 def normalize_phrase(phrase: str) -> str:
     """Canonical form accepted for generated phrases."""
     return " ".join(phrase.casefold().split())
+
+
+def read_private_password_file(path: str) -> bytearray:
+    """Read a current-user-only regular password file without following links."""
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"cannot safely open password file: {exc.strerror}") \
+            from exc
+
+    data = bytearray()
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("password file must be a regular file")
+        if info.st_uid != os.getuid():
+            raise ValueError("password file must be owned by the current user")
+        if info.st_mode & 0o077:
+            raise ValueError("password file must not allow group/other access")
+
+        while len(data) <= 4096:
+            chunk = os.read(fd, min(4097 - len(data), 4097))
+            if not chunk:
+                break
+            data.extend(chunk)
+        if len(data) > 4096:
+            raise ValueError("password file exceeds 4096 bytes")
+        if data.endswith(b"\r\n"):
+            del data[-2:]
+        elif data.endswith(b"\n"):
+            del data[-1:]
+        if not data:
+            raise ValueError("password file is empty")
+        if any(char in data for char in (0, 10, 13)):
+            raise ValueError("password file must contain one password line")
+        return data
+    except (OSError, ValueError):
+        for i in range(len(data)):
+            data[i] = 0
+        raise
+    finally:
+        os.close(fd)
 
 
 def read_masked_password(prompt: str) -> str:
@@ -1063,9 +1107,11 @@ class Console:
                 self.daemon._start_keepalive_locked()
         return result.returncode == 0
 
-    def authenticate_with_password(self, rid: str, password: bytes) -> bool:
-        """Refresh the daemon's sudo ticket using an already-unlocked code."""
-        self.say(f"[{rid}] authenticating with one-time password phrase...")
+    def authenticate_with_password(self, rid: str, password: bytes,
+                                   source: str = "one-time password phrase"
+                                   ) -> bool:
+        """Refresh the daemon's sudo ticket using a supplied password."""
+        self.say(f"[{rid}] authenticating with {source}...")
         try:
             result = subprocess.run(
                 ["sudo", "-S", "-k", "-v"], input=password + b"\n",
@@ -1204,8 +1250,8 @@ class Daemon:
                 if self._has_phrase_records("password_phrases"):
                     self.console.say(
                         "[keepalive] timestamp expired; use a one-time "
-                        "password phrase with `sudo-request -s passphrase` to "
-                        "authenticate")
+                        "password phrase or `sudo-request -s password-file` "
+                        "to authenticate")
                     continue
                 self.console.say("[keepalive] timestamp expired; "
                                  "re-authenticating")
@@ -1226,8 +1272,8 @@ class Daemon:
         try:
             result = subprocess.run(["sudo", "-n", "-v"],
                                     stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL)
-        except OSError:
+                                    stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
             return False
         return result.returncode == 0
 
@@ -1576,34 +1622,42 @@ class Daemon:
 
     def _handle_special_control(self, conn: socket.socket, rid: str,
                                  uid: int | None, request: dict) -> None:
-        """Handle phrase-free status and phrase-protected setting updates."""
+        """Handle status and setting updates authorized by phrase or password."""
         op = request["op"]
         if op == "pull":
+            sudo_unlocked = self.sudo_valid_nocheck()
             with self._settings_lock:
                 access = self._access_data()
                 state = {
                     "auto_accept": self.auto_accept,
                     "keep_sudo": self.keep_sudo,
+                    "sudo_unlocked": sudo_unlocked,
                     "settings_phrases_remaining": self._pool_count(
                         access, "settings_phrases"),
                     "password_phrases_remaining": self._pool_count(
                         access, "password_phrases"),
                 }
             state["help"] = [
-                "Settings changes require a one-use settings phrase.",
+                "Settings changes require a one-use settings phrase or "
+                "sudo-authenticated private password file.",
                 "A password phrase refreshes the daemon's sudo ticket and "
                 "runs no command.",
                 "The ticket lasts for sudo's normal timeout unless "
                 "keep_sudo is on.",
                 "Normal requests still require approval unless auto_accept "
                 "is on.",
+                "Checking sudo_unlocked may refresh the sudo ticket timeout.",
                 "To generate or replace both phrase lists, press 'g' in "
                 "the daemon terminal.",
                 "Use: sudo-request -s set auto_accept on \"<settings phrase>\" "
                 "(or use off instead of on).",
                 "Use: sudo-request -s set keep_sudo on \"<settings phrase>\" "
                 "(or use off instead of on).",
+                "A private password file can replace the settings phrase: "
+                "sudo-request -s set SETTING VALUE --password-file FILE.",
                 "Use: sudo-request -s passphrase \"<password phrase>\" "
+                "(refreshes sudo; runs no command).",
+                "Use: sudo-request -s password-file <private password file> "
                 "(refreshes sudo; runs no command).",
             ]
             self._special_reply(conn, json.dumps(state, indent=2) + "\n")
@@ -1622,14 +1676,68 @@ class Daemon:
             return
 
         with self.console.prompt_lock:
-            record = self._consume_phrase(
-                "settings_phrases", request["phrase"])
-            if record is None:
-                self._special_reply(
-                    conn, "settings phrase is invalid, already used, or "
-                    "could not be safely consumed; generate phrases with 'g' "
-                    "in the daemon terminal", 1)
-                return
+            password_file_args = request.get("argv", [])
+            if password_file_args:
+                if len(password_file_args) != 1 or request["phrase"]:
+                    self._special_reply(
+                        conn, "provide either a settings phrase or exactly "
+                        "one --password-file FILE", 1)
+                    return
+                try:
+                    password = read_private_password_file(
+                        password_file_args[0])
+                except (OSError, ValueError) as exc:
+                    self.console.audit(rid, "SETTINGS PASSWORD FILE REJECTED")
+                    self.audit_event({
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "id": rid,
+                        "uid": uid if uid is not None else os.getuid(),
+                        "mode": "settings",
+                        "operation": "set",
+                        "decision": "password-file-rejected",
+                        "authorization": "password-file",
+                    })
+                    self._special_reply(
+                        conn, f"password file rejected: {exc}", 1)
+                    return
+                try:
+                    authenticated = self.console.authenticate_with_password(
+                        rid, bytes(password), "private password file")
+                finally:
+                    for i in range(len(password)):
+                        password[i] = 0
+                if not authenticated:
+                    self.console.audit(
+                        rid, "SETTINGS PASSWORD FILE AUTH FAILED")
+                    self.audit_event({
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "id": rid,
+                        "uid": uid if uid is not None else os.getuid(),
+                        "mode": "settings",
+                        "operation": "set",
+                        "decision": "sudo-auth-failed",
+                        "authorization": "password-file",
+                    })
+                    self._special_reply(
+                        conn, "sudo rejected the supplied password; setting "
+                        "was not changed", 1)
+                    return
+                authorization = "password-file"
+            else:
+                if not request["phrase"]:
+                    self._special_reply(
+                        conn, "provide a settings phrase or "
+                        "--password-file FILE", 1)
+                    return
+                record = self._consume_phrase(
+                    "settings_phrases", request["phrase"])
+                if record is None:
+                    self._special_reply(
+                        conn, "settings phrase is invalid, already used, or "
+                        "could not be safely consumed; generate phrases with "
+                        "'g' in the daemon terminal", 1)
+                    return
+                authorization = "settings-phrase"
 
             want = request["value"] == "on"
             if setting == "auto_accept":
@@ -1637,18 +1745,22 @@ class Daemon:
                     self.auto_accept = want
                 self.console.say(
                     f"[settings] auto-accept={on_off(want)} "
-                    "(one-time phrase)")
+                    f"({authorization})")
                 changed = True
             else:
                 changed = self.set_keep_sudo(want, interactive=False)
             if not changed:
                 self._special_reply(
-                    conn, "setting was not changed; this phrase is spent. "
-                    "To enable keep_sudo remotely, authenticate with a "
-                    "password phrase first", 1)
+                    conn, "setting was not changed; keep_sudo requires an "
+                    "authenticated sudo ticket", 1)
                 return
 
-            self.console.audit(rid, f"SPECIAL SET {setting}={on_off(want)}")
+            if authorization == "password-file" and self.keep_sudo:
+                with self._settings_lock:
+                    self._start_keepalive_locked()
+            self.console.audit(
+                rid, f"SPECIAL SET {setting}={on_off(want)} "
+                f"({authorization})")
             self.audit_event({
                 "ts": datetime.now(timezone.utc).isoformat(),
                 "id": rid,
@@ -1658,6 +1770,7 @@ class Daemon:
                 "setting": setting,
                 "value": on_off(want),
                 "decision": "changed",
+                "authorization": authorization,
             })
             self._special_reply(
                 conn, f"{setting}={on_off(want)} (runtime only)\n")
@@ -1678,17 +1791,34 @@ class Daemon:
             return None
         return bytearray(password)
 
-    def _handle_special_passphrase(self, conn: socket.socket, rid: str,
-                                   uid: int | None, request: dict) -> None:
-        """Consume a password phrase to refresh sudo; run no command."""
+    def _handle_sudo_unlock(self, conn: socket.socket, rid: str,
+                            uid: int | None, request: dict,
+                            source: str) -> None:
+        """Use a phrase or private file to refresh sudo; run no command."""
         entry = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "id": rid,
             "uid": uid if uid is not None else os.getuid(),
             "mode": "sudo-unlock",
+            "source": source,
         }
         with self.console.prompt_lock:
-            password = self._special_password(request)
+            if source == "password-phrase":
+                password = self._special_password(request)
+            else:
+                try:
+                    if len(request.get("argv", [])) != 1:
+                        raise ValueError(
+                            "provide exactly one private password file")
+                    password = read_private_password_file(request["argv"][0])
+                except (IndexError, OSError, ValueError) as exc:
+                    password = None
+                    self.console.audit(rid, "PASSWORD FILE REJECTED")
+                    entry["decision"] = "password-file-rejected"
+                    self.audit_event(entry)
+                    self._special_reply(
+                        conn, f"password file rejected: {exc}", 1)
+                    return
             if password is None:
                 self.console.audit(rid, "ONE-TIME PASSWORD PHRASE FAILED")
                 entry["decision"] = "one-time-phrase-failed"
@@ -1699,23 +1829,29 @@ class Daemon:
                 return
             try:
                 authenticated = self.console.authenticate_with_password(
-                    rid, bytes(password))
+                    rid, bytes(password),
+                    ("one-time password phrase" if
+                     source == "password-phrase" else
+                     "private password file"))
             finally:
                 for i in range(len(password)):
                     password[i] = 0
             if not authenticated:
-                self.console.audit(rid, "ONE-TIME AUTH FAILED")
-                entry["decision"] = "one-time-auth-failed"
+                self.console.audit(rid, "SUDO UNLOCK AUTH FAILED")
+                entry["decision"] = "sudo-auth-failed"
                 self.audit_event(entry)
+                message = (
+                    "saved sudo password was rejected; that phrase is spent"
+                    if source == "password-phrase" else
+                    "sudo rejected the supplied password; no command was run")
                 self._special_reply(
-                    conn, "saved sudo password was rejected; that phrase "
-                    "is spent", 1)
+                    conn, message, 1)
                 return
             if self.keep_sudo:
                 with self._settings_lock:
                     self._start_keepalive_locked()
             self.console.audit(rid, "SUDO UNLOCKED; NO COMMAND RUN")
-            entry["decision"] = "password-phrase-unlocked"
+            entry["decision"] = "password-unlocked"
             self.audit_event(entry)
             self._special_reply(
                 conn, "sudo timestamp refreshed; no command was run\n")
@@ -1772,9 +1908,12 @@ class Daemon:
                     self._handle_special_control(
                         conn, rid_str, uid, special_request)
                     return
-                if special_request["op"] == "passphrase":
-                    self._handle_special_passphrase(
-                        conn, rid_str, uid, special_request)
+                if special_request["op"] in ("passphrase", "password-file"):
+                    source = ("password-phrase" if
+                              special_request["op"] == "passphrase" else
+                              "password-file")
+                    self._handle_sudo_unlock(
+                        conn, rid_str, uid, special_request, source)
                     return
                 self._special_reply(conn, "unknown special operation", 1)
                 return
@@ -2311,22 +2450,30 @@ OPTIONS
 SPECIAL ACCESS (-s)
 Use only when the user explicitly says they cannot reach their device but
 still wants privileged work—not for convenience or routine checks. Phrase
-lists must be set up in advance; the user supplies each phrase. Each phrase
-works once, even if the operation fails.
+actions need preconfigured lists and a user-supplied phrase; phrases work
+once, even if the operation fails.
   sudo-request -s pull
       Show current settings and phrase counts; no phrase needed.
-  sudo-request -s set auto_accept on|off SETTINGS-PHRASE
-  sudo-request -s set keep_sudo on|off SETTINGS-PHRASE
+      Checks sudo status with `sudo -n -v`, which may refresh its timeout.
+  sudo-request -s set SETTING VALUE SETTINGS-PHRASE
       Change one setting for this daemon session. auto_accept on approves
       ordinary requests until switched off or the daemon exits.
+  sudo-request -s set SETTING VALUE --password-file FILE
+      Authenticate with sudo and change one runtime setting; runs no command.
+      The private file has the same ownership, permissions, and symlink
+      requirements as the password-file ticket refresh below.
   sudo-request -s passphrase PASSWORD-PHRASE
       Refresh the sudo ticket; runs no command and approves no requests.
       Ticket lasts for sudo's timeout unless keep_sudo is on. Ordinary
       requests still need approval unless auto_accept is on.
+  sudo-request -s password-file FILE
+      Refresh the sudo ticket from a private password file; runs no command.
+      File must be user-owned, regular, mode 0600 or stricter, and not a
+      symlink. The daemon leaves it in place; remove it after use.
 
-Quote phrases. They may appear in process listings or shell history; share
-only to authorize that action. Press 'g' in the daemon terminal to create
-lists; setup requires gpg and an interactive TTY.
+Quote phrases; they may appear in process listings or shell history. Press
+'g' in the daemon terminal to create lists; setup requires gpg and an
+interactive TTY.
 
 Example:
   sudo-request pacman -Syu
@@ -2393,19 +2540,27 @@ def parse_cli(argv: list[str]) -> tuple[str, bool, list[str]]:
 
 
 def parse_special_cli(args: list[str]) -> dict:
-    """Parse the explicit -s pull/set/passphrase forms."""
+    """Parse the explicit -s special-access forms."""
     if not args:
-        _usage_error("-s requires pull, set, or passphrase")
+        _usage_error("-s requires pull, set, passphrase, or password-file")
     op = args[0]
     if op == "pull":
         if len(args) != 1:
             _usage_error("-s pull takes no extra arguments")
         return {"op": "pull"}
     if op == "set":
-        if len(args) != 4:
-            _usage_error("use: sudo-request -s set SETTING on|off "
-                         "SETTINGS-PHRASE")
-        setting, value, phrase = args[1:]
+        if (len(args) == 5 and args[3] == "--password-file"
+                and args[4]):
+            setting, value = args[1:3]
+            phrase = ""
+            password_file = args[4]
+        elif len(args) == 4 and args[3] != "--password-file":
+            setting, value, phrase = args[1:]
+            password_file = None
+        else:
+            _usage_error(
+                "use: sudo-request -s set SETTING VALUE "
+                "SETTINGS-PHRASE or --password-file FILE")
         setting = setting.replace("-", "_")
         value = value.lower()
         if setting not in ("auto_accept", "keep_sudo"):
@@ -2413,11 +2568,20 @@ def parse_special_cli(args: list[str]) -> dict:
         if value not in ("on", "off"):
             _usage_error("setting value must be on or off")
         if not phrase.strip():
-            _usage_error("settings phrase cannot be empty")
-        return {"op": "set", "setting": setting,
-                "value": value, "phrase": phrase}
+            if password_file is None:
+                _usage_error("settings phrase cannot be empty")
+        result = {"op": "set", "setting": setting,
+                  "value": value, "phrase": phrase}
+        if password_file is not None:
+            result["argv"] = [password_file]
+        return result
+    if op == "password-file":
+        if len(args) != 2 or not args[1]:
+            _usage_error("use: sudo-request -s password-file FILE")
+        return {"op": "password-file", "argv": [args[1]]}
     if op != "passphrase":
-        _usage_error("-s operation must be pull, set, or passphrase")
+        _usage_error("-s operation must be pull, set, passphrase, or "
+                     "password-file")
     if len(args) != 2:
         _usage_error("use: sudo-request -s passphrase PASSWORD-PHRASE")
     phrase = args[1]

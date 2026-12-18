@@ -132,16 +132,27 @@ password. It invalidates unused phrases from the previous lists.
 sudo-request -s pull
 sudo-request -s set auto_accept on  "<one settings phrase>"
 sudo-request -s set keep_sudo off   "<one settings phrase>"
+sudo-request -s set auto_accept off --password-file /path/to/private/sudo-password
 sudo-request -s passphrase "<one password phrase>"
+sudo-request -s password-file /path/to/private/sudo-password
 sudo-request pacman -Syu
 ```
 
-`-s pull` is read-only and requires no phrase. It reports the current
-runtime settings, how many phrases remain in each pool, and the commands
-for changing settings. Setting changes last only until changed again or
-the daemon exits. In particular, `auto_accept on` skips confirmation for
-all subsequent ordinary requests while it remains enabled; turn it off
-with another settings phrase when finished.
+`-s pull` requires no phrase. It reports current settings, remaining phrase
+counts, and whether sudo is unlocked. The status check uses `sudo -n -v`,
+which may refresh the sudo ticket timeout. Setting changes last only until
+changed again or the daemon exits. In particular, `auto_accept on` skips
+confirmation for subsequent ordinary requests; turn it off with another
+settings phrase or an authenticated password-file setting change when
+finished.
+
+`-s set SETTING VALUE PHRASE` changes one runtime setting with a one-use
+settings phrase. Alternatively, `-s set SETTING VALUE --password-file FILE`
+authenticates the user's sudo credential from a private file before changing
+the setting. This changes only the daemon's runtime state; it runs no command
+and does not edit system or persistent configuration. The password file
+follows the same ownership, permission, symlink, and cleanup rules as the
+`-s password-file` ticket-refresh form below.
 
 `-s passphrase` consumes a password phrase and refreshes the daemon's sudo
 ticket, but executes no command. The daemon decrypts the sudo password
@@ -158,13 +169,22 @@ approved until it is turned off or the daemon exits. Password and settings
 phrases are distinct lists. Phrase arguments can appear briefly in process
 listings and shell history; quote them and keep those channels private.
 
+`-s password-file FILE` is an alternative direct ticket refresh for remote
+use when the user explicitly authorizes it. The daemon reads the password
+from the file, runs no command, and does not log the password or file path.
+The file must be a regular file owned by the current user, inaccessible to
+group/other users (for example, mode `0600`), and not a symlink; it may
+contain one password line up to 4096 bytes. The daemon does not remove it.
+Delete the temporary file after use; while it remains, it can be reused.
+
 If the daemon restarts with password phrases configured, it can start
 without an interactive sudo prompt; `-s passphrase` can authenticate it
 while the user is away. Ordinary requests still follow the normal approval
 flow unless `auto_accept` is on. GnuPG is needed to generate both phrase
 pools and to use password phrases. A `-s set` operation still requires a
-one-time settings phrase, but does not use GPG; ordinary requests and
-`-s pull` need neither GPG nor a phrase.
+one-time settings phrase or sudo-authenticated password file, but does not
+use GPG; ordinary requests and `-s pull` need neither GPG nor a phrase. The
+direct `-s password-file` alternative also does not use GPG.
 
 ## Daemon window keys (no Enter needed)
 

@@ -198,6 +198,7 @@ class SpecialAccessTest(DaemonCase, unittest.TestCase):
         self.assertEqual(out.returncode, 0)
         state = json.loads(out.stdout)
         self.assertFalse(state["auto_accept"])
+        self.assertTrue(state["sudo_unlocked"])
         self.assertEqual(state["settings_phrases_remaining"], 4)
 
         out = self.run_client("-s", "set", "auto_accept", "on",
@@ -238,6 +239,7 @@ class SpecialPasswordTest(DaemonCase, unittest.TestCase):
         self.start_daemon({
             "auto_accept": True,
             "keep_sudo": True,
+            "audit_log": "{TMP}/audit.jsonl",
             "special_access": {
                 "settings_phrases": [],
                 "password_phrases": [record],
@@ -246,11 +248,16 @@ class SpecialPasswordTest(DaemonCase, unittest.TestCase):
                       "FAKE_SUDO_PASSWORD": "secret"})
 
     def test_password_phrase_refreshes_ticket_without_running_a_command(self):
+        state = json.loads(self.run_client("-s", "pull").stdout)
+        self.assertFalse(state["sudo_unlocked"])
+
         out = self.run_client("-s", "passphrase", self.phrase)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout,
                          b"sudo timestamp refreshed; no command was run\n")
         self.assertNotIn(self.phrase.encode(), self.daemon_log_text().encode())
+        state = json.loads(self.run_client("-s", "pull").stdout)
+        self.assertTrue(state["sudo_unlocked"])
 
         command = self.run_client("echo", "one-time-unlocked-command")
         self.assertEqual(command.returncode, 0, command.stderr)
@@ -259,6 +266,92 @@ class SpecialPasswordTest(DaemonCase, unittest.TestCase):
         reused = self.run_client("-s", "passphrase", self.phrase)
         self.assertEqual(reused.returncode, 1)
         self.assertIn(b"invalid, already used", reused.stderr)
+
+    def test_private_password_file_refreshes_ticket_and_remains_for_user(self):
+        path = os.path.join(self.tmp, "sudo-password")
+        with open(path, "wb") as fh:
+            fh.write(b"secret\n")
+        os.chmod(path, 0o600)
+
+        before = json.loads(self.run_client("-s", "pull").stdout)
+        self.assertFalse(before["sudo_unlocked"])
+        out = self.run_client("-s", "password-file", path)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout,
+                         b"sudo timestamp refreshed; no command was run\n")
+        self.assertTrue(os.path.exists(path))
+        after = json.loads(self.run_client("-s", "pull").stdout)
+        self.assertTrue(after["sudo_unlocked"])
+        self.assertNotIn(b"secret", self.daemon_log_text().encode())
+        with open(os.path.join(self.tmp, "audit.jsonl"),
+                  encoding="utf-8") as fh:
+            audit_text = fh.read()
+        self.assertNotIn("secret", audit_text)
+        self.assertNotIn(path, audit_text)
+        audit_entry = json.loads(audit_text)
+        self.assertEqual(audit_entry["source"], "password-file")
+        os.unlink(path)
+
+    def test_password_file_authorizes_runtime_setting_change(self):
+        path = os.path.join(self.tmp, "admin-password")
+        with open(path, "wb") as fh:
+            fh.write(b"secret\n")
+        os.chmod(path, 0o600)
+
+        out = self.run_client(
+            "-s", "set", "auto_accept", "off", "--password-file", path)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, b"auto_accept=off (runtime only)\n")
+        state = json.loads(self.run_client("-s", "pull").stdout)
+        self.assertFalse(state["auto_accept"])
+        self.assertTrue(state["sudo_unlocked"])
+        self.assertTrue(os.path.exists(path))
+
+        with open(os.path.join(self.tmp, "audit.jsonl"),
+                  encoding="utf-8") as fh:
+            audit_text = fh.read()
+        self.assertNotIn("secret", audit_text)
+        self.assertNotIn(path, audit_text)
+        audit_entry = json.loads(audit_text)
+        self.assertEqual(audit_entry["mode"], "settings")
+        self.assertEqual(audit_entry["setting"], "auto_accept")
+        self.assertEqual(audit_entry["value"], "off")
+        self.assertEqual(audit_entry["authorization"], "password-file")
+        os.unlink(path)
+
+    def test_password_file_setting_change_rejects_bad_password(self):
+        path = os.path.join(self.tmp, "admin-password")
+        with open(path, "wb") as fh:
+            fh.write(b"wrong-password\n")
+        os.chmod(path, 0o600)
+
+        out = self.run_client(
+            "-s", "set", "auto_accept", "off", "--password-file", path)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(b"sudo rejected", out.stderr)
+        state = json.loads(self.run_client("-s", "pull").stdout)
+        self.assertTrue(state["auto_accept"])
+        self.assertFalse(state["sudo_unlocked"])
+        os.unlink(path)
+
+    def test_password_file_rejects_insecure_permissions_and_symlinks(self):
+        path = os.path.join(self.tmp, "sudo-password")
+        with open(path, "wb") as fh:
+            fh.write(b"secret\n")
+        os.chmod(path, 0o644)
+
+        out = self.run_client("-s", "password-file", path)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(b"must not allow group/other access", out.stderr)
+        self.assertFalse(json.loads(self.run_client("-s", "pull").stdout)
+                         ["sudo_unlocked"])
+
+        os.chmod(path, 0o600)
+        link = os.path.join(self.tmp, "password-link")
+        os.symlink(path, link)
+        out = self.run_client("-s", "password-file", link)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn(b"cannot safely open password file", out.stderr)
 
 
 if __name__ == "__main__":

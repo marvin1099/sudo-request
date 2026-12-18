@@ -43,13 +43,25 @@ class ParseTest(unittest.TestCase):
             {"op": "set", "setting": "auto_accept", "value": "on",
              "phrase": "maple quiet river"})
         self.assertEqual(
+            mod.parse_special_cli(
+                ["set", "keep_sudo", "off", "--password-file",
+                 "/tmp/sudo-password"]),
+            {"op": "set", "setting": "keep_sudo", "value": "off",
+             "phrase": "", "argv": ["/tmp/sudo-password"]})
+        self.assertEqual(
             mod.parse_special_cli(["passphrase", "seed phrase"]),
             {"op": "passphrase", "phrase": "seed phrase"})
+        self.assertEqual(
+            mod.parse_special_cli(["password-file", "/tmp/sudo-password"]),
+            {"op": "password-file", "argv": ["/tmp/sudo-password"]})
 
     def test_special_mode_rejects_bad_shapes(self):
         for args in ([], ["pull", "extra"], ["set", "auto_accept", "yes", "x"],
                      ["set", "terminal", "on", "x"],
-                     ["passphrase", "phrase", "echo", "bad"]):
+                     ["set", "auto_accept", "on", "--password-file"],
+                     ["set", "auto_accept", "on", "--password-file", ""],
+                     ["passphrase", "phrase", "echo", "bad"],
+                     ["password-file"], ["password-file", ""]):
             with self.subTest(args=args), self.assertRaises(SystemExit) as ctx:
                 mod.parse_special_cli(args)
             self.assertEqual(ctx.exception.code, 1)
@@ -70,8 +82,11 @@ class ParseTest(unittest.TestCase):
     def test_help_documents_away_from_device_gate(self):
         self.assertIn("Use only when the user explicitly says they cannot reach",
                       mod.USAGE)
-        self.assertIn("Each phrase\nworks once", mod.USAGE)
+        self.assertIn("phrases work\nonce", mod.USAGE)
         self.assertIn("runs no command and approves no requests", mod.USAGE)
+        self.assertIn("sudo-request -s password-file FILE", mod.USAGE)
+        self.assertIn("sudo-request -s set SETTING VALUE --password-file FILE",
+                      mod.USAGE)
 
     def test_unknown_options_rejected(self):
         for argv in (["-x"], ["-V"], ["-flag-locking-command"],
