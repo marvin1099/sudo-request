@@ -25,6 +25,10 @@ Only the first argument is parsed as options; use `-s` by itself. `-p`
 passes remaining arguments to sudo verbatim, but requests still go through
 the daemon's approval flow. Other arguments go to the command
 (`sudo-request cmd -u` passes `-u` to `cmd`).
+The exact forms `sudo-request -p -h`, `sudo-request -p --help`, and
+`sudo-request -p -V` call sudo directly for help or version information.
+If the running daemon predates sudo passthrough support, other `-p` requests
+fail safely with a restart-daemon message rather than running unprivileged.
 
 ## Special access — strict gate
 
