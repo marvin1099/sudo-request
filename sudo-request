@@ -2632,7 +2632,7 @@ Only the first argument is parsed as options; use -s by itself.
 OPTIONS
   -u                 run COMMAND as your user with sudo unlocked
   -p                 pass command arguments verbatim (for dash-leading cmds)
-                      (`sudo-request -p -h` shows sudo's help)
+                      (`-p -h` shows sudo help; `-p -V` shows sudo version)
   -s                 one-time phrase actions (forms below)
   -h                 show help
   -v                 show version
@@ -2710,6 +2710,8 @@ def parse_cli(argv: list[str]) -> tuple[str, bool, list[str]]:
         # A bare dash-leading command is normally passed to `sudo` after `--`.
         # Reserve its help flags for sudo itself, as users expect from `-p`.
         return "sudo-help", False, []
+    if first == "-p" and len(argv) == 2 and argv[1] == "-V":
+        return "sudo-version", False, []
     if first == _DAEMON_TOKEN:
         if len(argv) > 1:
             _usage_error(f"{_DAEMON_TOKEN} takes no arguments")
@@ -2802,9 +2804,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg, fresh = load_config()
         return Daemon(cfg, first_run=fresh).serve()
 
-    if action == "sudo-help":
+    if action in ("sudo-help", "sudo-version"):
+        sudo_option = "-h" if action == "sudo-help" else "-V"
         try:
-            return subprocess.run(["sudo", "-h"]).returncode
+            return subprocess.run(["sudo", sudo_option]).returncode
         except OSError as exc:
             print(f"sudo-request: cannot run sudo: {exc}", file=sys.stderr)
             return 127

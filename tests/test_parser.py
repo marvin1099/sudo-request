@@ -28,6 +28,10 @@ class ParseTest(unittest.TestCase):
                          ("sudo-help", False, []))
         self.assertEqual(mod.parse_cli(["-p", "--help"]),
                          ("sudo-help", False, []))
+        self.assertEqual(mod.parse_cli(["-p", "-V"]),
+                         ("sudo-version", False, []))
+        self.assertEqual(mod.parse_cli(["-p", "-v"]),
+                         ("run", False, ["-v"]))
 
     def test_delegated(self):
         self.assertEqual(mod.parse_cli(["-u", "echo", "x"]),
