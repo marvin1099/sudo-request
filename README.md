@@ -103,15 +103,19 @@ starts with `-`. Everything else is the command, verbatim.
 | Option | Meaning                                                        |
 | ------ | -------------------------------------------------------------- |
 | `-u`   | delegated mode: run as your user with a usable sudo timestamp  |
-| `-p`   | pass the rest through verbatim (for commands starting with `-`) |
+| `-p`   | pass the remaining arguments to sudo verbatim                    |
 | `-s`   | special one-time phrase actions; forms below                    |
 | `-h`   | show help (`--help` also works, nothing else long does)        |
 | `-v`   | print version                                                  |
 
-Letters combine (`-up`). A leading `-p` forces literal treatment:
-`sudo-request -p -weird-flag` runs `-weird-flag` instead of erroring.
+Letters combine; `-u` keeps its delegated-mode meaning in a combination
+such as `-up`, while standalone `-p` passes all remaining arguments
+to sudo rather than interpreting leading dashes as command names. For
+example, `sudo-request -p -n true` passes `-n` to sudo, and
+`sudo-request -p -- ./-weird-flag` passes a dash-leading command after
+sudo's `--`. Ordinary commands still go through the daemon's approval flow.
 The exact forms `sudo-request -p -h` and `sudo-request -p --help` display
-sudo's own help directly. `sudo-request -p -V` displays sudo's version.
+sudo's help directly. `sudo-request -p -V` displays sudo's version.
 Use `-s` on its own; it does not combine with other short options.
 
 ### One-time phrase access

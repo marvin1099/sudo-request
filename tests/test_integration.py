@@ -39,9 +39,13 @@ class RoundtripTest(DaemonCase, unittest.TestCase):
         out = self.run_client("-u", "cat", input=b"piped-data\n")
         self.assertEqual((out.returncode, out.stdout), (0, b"piped-data\n"))
 
-    def test_passthrough_dash_command(self):
-        out = self.run_client("-p", "echo", "fine")
-        self.assertEqual(out.stdout, b"fine\n")
+    def test_sudo_passthrough_options_still_use_daemon(self):
+        out = self.run_client("-p", "-n", "echo", "forwarded-option")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, b"forwarded-option\n")
+        self.assertIn(
+            "    sudo '-n' 'echo' 'forwarded-option'",
+            self.daemon_log_text())
 
     def test_passthrough_sudo_help(self):
         out = self.run_client("-p", "-h")

@@ -42,6 +42,7 @@ from typing import NoReturn
 VERSION = "0.3.0"
 PROTOCOL_HELLO = b"sudo-request/1"
 SPECIAL_MODE = 2
+SUDO_PASSTHROUGH_MODE = 3
 PHRASE_WORD_COUNT = 12
 PHRASE_POOL_SIZE = 10
 PHRASE_HASH_ROUNDS = 200_000
@@ -97,6 +98,8 @@ ERROR = 13       # either way: fatal error message
 BYE = 14         # either way: clean disconnect
 SPECIAL_QUERY = 15  # client -> daemon: check support for -s operations
 SPECIAL_READY = 16  # daemon -> client: -s operations supported
+SUDO_PASSTHROUGH_QUERY = 17  # client -> daemon: check support for -p mode
+SUDO_PASSTHROUGH_READY = 18  # daemon -> client: -p mode supported
 
 # Environment handling: pass everything through EXCEPT known hijack vectors.
 #
@@ -2066,6 +2069,8 @@ class Daemon:
                         hello_ok = (data == PROTOCOL_HELLO)
                     elif typ == SPECIAL_QUERY and hello_ok:
                         send_frame(conn, SPECIAL_READY, b"1")
+                    elif typ == SUDO_PASSTHROUGH_QUERY and hello_ok:
+                        send_frame(conn, SUDO_PASSTHROUGH_READY, b"1")
                     elif typ == REQUEST and hello_ok:
                         request_payload = data
                         request = decode_request(data)
@@ -2107,6 +2112,8 @@ class Daemon:
                 self._special_reply(conn, "unknown special operation", 1)
                 return
             display = " ".join(repr(a) for a in argv)
+            if mode == SUDO_PASSTHROUGH_MODE:
+                display = "sudo " + display
             if len(display) > 2000:
                 display = display[:2000] + " ..."
 
@@ -2114,7 +2121,10 @@ class Daemon:
                 "ts": datetime.now(timezone.utc).isoformat(),
                 "id": rid_str,
                 "uid": uid if uid is not None else os.getuid(),
-                "mode": "sudo" if mode == 0 else "delegated",
+                "mode": (
+                    "sudo-passthrough"
+                    if mode == SUDO_PASSTHROUGH_MODE else
+                    "sudo" if mode == 0 else "delegated"),
                 "cwd": cwd,
             }
             if _as_bool(self.cfg.get("audit_command", True)):
@@ -2164,6 +2174,8 @@ class Daemon:
 
             if mode == 0:
                 cmd = ["sudo", "-E", "--"] + argv
+            elif mode == SUDO_PASSTHROUGH_MODE:
+                cmd = ["sudo", "-E"] + argv
             else:
                 cmd = argv
 
@@ -2482,11 +2494,21 @@ def run_client(mode: int, argv: list[str], cfg: dict,
                 value=special.get("value", ""),
                 argv=special.get("argv", []))
         send_frame(sock, HELLO, PROTOCOL_HELLO)
+        capability = None
         if special is not None:
             # Older daemon windows ignore this optional query. Detect that
             # before sending a special envelope that they cannot interpret.
+            capability = (
+                SPECIAL_QUERY, SPECIAL_READY,
+                "restart the daemon window to use -s special access")
+        elif mode == SUDO_PASSTHROUGH_MODE:
+            capability = (
+                SUDO_PASSTHROUGH_QUERY, SUDO_PASSTHROUGH_READY,
+                "restart the daemon window to use -p sudo passthrough")
+        if capability is not None:
+            query_type, ready_type, restart_message = capability
             sock.settimeout(0.75)
-            send_frame(sock, SPECIAL_QUERY)
+            send_frame(sock, query_type)
             try:
                 typ, data = recv_frame(sock)
             except (EOFError, OSError, socket.timeout):
@@ -2494,13 +2516,12 @@ def run_client(mode: int, argv: list[str], cfg: dict,
                     send_frame(sock, BYE)
                 except OSError:
                     pass
-                print("sudo-request: restart the daemon window to use -s "
-                      "special access", file=sys.stderr)
+                print(f"sudo-request: {restart_message}", file=sys.stderr)
                 sock.close()
                 return 1
-            if typ != SPECIAL_READY or data != b"1":
-                print("sudo-request: daemon does not support -s special "
-                      "access; restart the daemon window", file=sys.stderr)
+            if typ != ready_type or data != b"1":
+                print("sudo-request: daemon does not support this request; "
+                      + restart_message, file=sys.stderr)
                 sock.close()
                 return 1
             sock.settimeout(None)
@@ -2631,7 +2652,7 @@ Only the first argument is parsed as options; use -s by itself.
 
 OPTIONS
   -u                 run COMMAND as your user with sudo unlocked
-  -p                 pass command arguments verbatim (for dash-leading cmds)
+  -p                 pass remaining arguments to sudo verbatim
                       (`-p -h` shows sudo help; `-p -V` shows sudo version)
   -s                 one-time phrase actions (forms below)
   -h                 show help
@@ -2679,7 +2700,7 @@ Example:
   sudo-request pacman -Syu
   echo foo | sudo-request tee /etc/example.conf
   sudo-request -u paru -Syu
-  sudo-request -p -flag-looking-command --foo
+  sudo-request -p -- -flag-looking-command --foo
 """
 
 
@@ -2693,8 +2714,9 @@ def parse_cli(argv: list[str]) -> tuple[str, bool, list[str]]:
     """Split argv into (action, delegated, command).
 
     Only argv[0] is interpreted as options, and only if it starts with
-    '-'. Short letters may combine (e.g. '-up'). A '-p' passes everything
-    after it to the command verbatim, so dash-leading commands work.
+    '-'. Short letters may combine (e.g. '-up'). In normal sudo mode,
+    '-p' passes all remaining arguments to sudo verbatim. With '-u', the
+    command instead runs as the current user.
     The undocumented daemon token is accepted only as the sole argument
     and yields the 'daemon' action. Prints help/version/errors and
     raises SystemExit for those cases.
@@ -2707,11 +2729,10 @@ def parse_cli(argv: list[str]) -> tuple[str, bool, list[str]]:
         return "special", False, list(argv[1:])
     if (first == "-p" and len(argv) == 2
             and argv[1] in ("-h", "--help")):
-        # A bare dash-leading command is normally passed to `sudo` after `--`.
-        # Reserve its help flags for sudo itself, as users expect from `-p`.
-        return "sudo-help", False, []
+        # Help is informational, so it can be shown without a daemon request.
+        return "sudo-help", False, [argv[1]]
     if first == "-p" and len(argv) == 2 and argv[1] == "-V":
-        return "sudo-version", False, []
+        return "sudo-version", False, [argv[1]]
     if first == _DAEMON_TOKEN:
         if len(argv) > 1:
             _usage_error(f"{_DAEMON_TOKEN} takes no arguments")
@@ -2725,11 +2746,12 @@ def parse_cli(argv: list[str]) -> tuple[str, bool, list[str]]:
     if not (first.startswith("-") and len(first) > 1):
         return "run", False, list(argv)
     delegated = False
+    sudo_passthrough = False
     for ch in first[1:]:
         if ch == "u":
             delegated = True
         elif ch == "p":
-            pass  # rest of argv is always the command, verbatim
+            sudo_passthrough = True
         elif ch == "h":
             print(USAGE, end="")
             raise SystemExit(0)
@@ -2743,7 +2765,8 @@ def parse_cli(argv: list[str]) -> tuple[str, bool, list[str]]:
     if not command:
         print(USAGE, end="")
         raise SystemExit(1)
-    return "run", delegated, command
+    action = "sudo-passthrough" if sudo_passthrough and not delegated else "run"
+    return action, delegated, command
 
 
 def parse_special_cli(args: list[str]) -> dict:
@@ -2805,9 +2828,8 @@ def main(argv: list[str] | None = None) -> int:
         return Daemon(cfg, first_run=fresh).serve()
 
     if action in ("sudo-help", "sudo-version"):
-        sudo_option = "-h" if action == "sudo-help" else "-V"
         try:
-            return subprocess.run(["sudo", sudo_option]).returncode
+            return subprocess.run(["sudo", *command]).returncode
         except OSError as exc:
             print(f"sudo-request: cannot run sudo: {exc}", file=sys.stderr)
             return 127
@@ -2817,6 +2839,9 @@ def main(argv: list[str] | None = None) -> int:
     if action == "special":
         special = parse_special_cli(command)
         return run_client(0, [], cfg, special=special)
+
+    if action == "sudo-passthrough":
+        return run_client(SUDO_PASSTHROUGH_MODE, command, cfg)
 
     mode = 1 if delegated else 0
     return run_client(mode, command, cfg)

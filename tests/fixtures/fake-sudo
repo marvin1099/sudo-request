@@ -6,7 +6,7 @@
 #   FAKE_SUDO_UNLOCKED=0            -> no initial timestamp exists
 #   FAKE_SUDO_PASSWORD=secret (default)
 #   FAKE_SUDO_EXPECT_ASKPASS=1       -> reject non-askpass password auth
-# Anything else (`sudo -E -- cmd ...`) is executed directly.
+# Command invocations, including forwarded sudo options, are executed directly.
 set -u
 
 unlocked="${FAKE_SUDO_UNLOCKED:-1}"
@@ -70,9 +70,17 @@ if [ "$validate" = "1" ]; then
     exit 1
 fi
 
-# `sudo -E -- cmd ...`: drop sudo's own flags, run the command.
+# `sudo -E [options] [--] cmd ...`: drop sudo's own flags, run the command.
 while [ $# -gt 0 ]; do
-    [ "$1" = "--" ] && { shift; break; }
-    shift
+    case "$1" in
+        --) shift; break ;;
+        -E|-n|-A|-H|-P|-B|-b|-i|-s) shift ;;
+        -u|-g|-h|-p|-R|-D|-T|-C|-U)
+            shift
+            [ $# -gt 0 ] && shift
+            ;;
+        -*) exit 90 ;;
+        *) break ;;
+    esac
 done
 exec "$@"

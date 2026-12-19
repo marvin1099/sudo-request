@@ -21,17 +21,17 @@ class ParseTest(unittest.TestCase):
 
     def test_passthrough(self):
         self.assertEqual(mod.parse_cli(["-p", "printf", "hi"]),
-                         ("run", False, ["printf", "hi"]))
+                         ("sudo-passthrough", False, ["printf", "hi"]))
         self.assertEqual(mod.parse_cli(["-p", "-weird", "--foo"]),
-                         ("run", False, ["-weird", "--foo"]))
+                         ("sudo-passthrough", False, ["-weird", "--foo"]))
         self.assertEqual(mod.parse_cli(["-p", "-h"]),
-                         ("sudo-help", False, []))
+                         ("sudo-help", False, ["-h"]))
         self.assertEqual(mod.parse_cli(["-p", "--help"]),
-                         ("sudo-help", False, []))
+                         ("sudo-help", False, ["--help"]))
         self.assertEqual(mod.parse_cli(["-p", "-V"]),
-                         ("sudo-version", False, []))
+                         ("sudo-version", False, ["-V"]))
         self.assertEqual(mod.parse_cli(["-p", "-v"]),
-                         ("run", False, ["-v"]))
+                         ("sudo-passthrough", False, ["-v"]))
 
     def test_delegated(self):
         self.assertEqual(mod.parse_cli(["-u", "echo", "x"]),

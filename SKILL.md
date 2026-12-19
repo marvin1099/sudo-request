@@ -17,11 +17,14 @@ description: "Sudo and root access on this machine: load before installing syste
 ```sh
 sudo-request COMMAND [ARGS...]
 sudo-request -u COMMAND [ARGS...]   # for commands like paru that run as the user and call sudo
-sudo-request -p -weird-flag         # -p: pass dash-leading commands verbatim
+sudo-request -p -n true            # -p: pass remaining arguments to sudo
+sudo-request -p -- ./-weird-flag   # use sudo's `--` for a dash-leading command
 ```
 
-Only the first argument is parsed as options; use `-s` by itself. Other
-arguments go to the command (`sudo-request cmd -u` passes `-u` to `cmd`).
+Only the first argument is parsed as options; use `-s` by itself. `-p`
+passes remaining arguments to sudo verbatim, but requests still go through
+the daemon's approval flow. Other arguments go to the command
+(`sudo-request cmd -u` passes `-u` to `cmd`).
 
 ## Special access — strict gate
 
