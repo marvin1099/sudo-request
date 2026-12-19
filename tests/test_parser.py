@@ -87,6 +87,9 @@ class ParseTest(unittest.TestCase):
         self.assertIn("sudo-request -s password-file FILE", mod.USAGE)
         self.assertIn("sudo-request -s set SETTING VALUE --password-file FILE",
                       mod.USAGE)
+        self.assertIn("Refreshing the sudo ticket alone is not enough",
+                      mod.USAGE)
+        self.assertIn("also approves requests already waiting", mod.USAGE)
 
     def test_unknown_options_rejected(self):
         for argv in (["-x"], ["-V"], ["-flag-locking-command"],

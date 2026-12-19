@@ -245,7 +245,8 @@ class SpecialPasswordTest(DaemonCase, unittest.TestCase):
                 "password_phrases": [record],
             },
         }, extra_env={"FAKE_SUDO_UNLOCKED": "0",
-                      "FAKE_SUDO_PASSWORD": "secret"})
+                      "FAKE_SUDO_PASSWORD": "secret",
+                      "FAKE_SUDO_EXPECT_ASKPASS": "1"})
 
     def test_password_phrase_refreshes_ticket_without_running_a_command(self):
         state = json.loads(self.run_client("-s", "pull").stdout)
@@ -266,6 +267,43 @@ class SpecialPasswordTest(DaemonCase, unittest.TestCase):
         reused = self.run_client("-s", "passphrase", self.phrase)
         self.assertEqual(reused.returncode, 1)
         self.assertIn(b"invalid, already used", reused.stderr)
+
+    def test_phrase_failures_stay_generic_but_audit_failure_stage(self):
+        mod = load_script()
+        record = mod._new_phrase_record(self.phrase)
+        record["encrypted_password"] = "not-valid-base64"
+        self.start_daemon({
+            "auto_accept": True,
+            "keep_sudo": True,
+            "audit_log": "{TMP}/audit.jsonl",
+            "special_access": {
+                "settings_phrases": [],
+                "password_phrases": [record],
+            },
+        }, extra_env={"FAKE_SUDO_UNLOCKED": "0",
+                      "FAKE_SUDO_PASSWORD": "secret"})
+
+        generic_error = (
+            b"sudo-request: password phrase is invalid, already used, or "
+            b"could not unlock the saved password\n")
+        unmatched = self.run_client("-s", "passphrase", "not the phrase")
+        self.assertEqual(unmatched.returncode, 1)
+        self.assertEqual(unmatched.stderr, generic_error)
+
+        decrypt_failed = self.run_client("-s", "passphrase", self.phrase)
+        self.assertEqual(decrypt_failed.returncode, 1)
+        self.assertEqual(decrypt_failed.stderr, generic_error)
+
+        with open(os.path.join(self.tmp, "audit.jsonl"),
+                  encoding="utf-8") as fh:
+            audit_text = fh.read()
+        entries = [json.loads(line) for line in audit_text.splitlines()]
+        self.assertEqual(
+            [entry["failure_stage"] for entry in entries],
+            ["phrase-not-matched-or-not-consumed",
+             "saved-password-decryption-failed"])
+        self.assertNotIn(self.phrase, audit_text)
+        self.assertNotIn("secret", audit_text)
 
     def test_private_password_file_refreshes_ticket_and_remains_for_user(self):
         path = os.path.join(self.tmp, "sudo-password")
@@ -290,6 +328,28 @@ class SpecialPasswordTest(DaemonCase, unittest.TestCase):
         self.assertNotIn(path, audit_text)
         audit_entry = json.loads(audit_text)
         self.assertEqual(audit_entry["source"], "password-file")
+        os.unlink(path)
+
+    def test_ticket_unlock_reminds_that_approval_is_separate(self):
+        self.start_daemon({
+            "auto_accept": False,
+            "keep_sudo": False,
+            "special_access": {
+                "settings_phrases": [],
+                "password_phrases": [],
+            },
+        }, extra_env={"FAKE_SUDO_UNLOCKED": "0",
+                      "FAKE_SUDO_PASSWORD": "secret",
+                      "FAKE_SUDO_EXPECT_ASKPASS": "1"})
+        path = os.path.join(self.tmp, "sudo-password")
+        with open(path, "wb") as fh:
+            fh.write(b"secret\n")
+        os.chmod(path, 0o600)
+
+        out = self.run_client("-s", "password-file", path)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(b"does not remove local approval prompts", out.stdout)
+        self.assertIn(b"set auto_accept on --password-file FILE", out.stdout)
         os.unlink(path)
 
     def test_password_file_authorizes_runtime_setting_change(self):
@@ -318,6 +378,90 @@ class SpecialPasswordTest(DaemonCase, unittest.TestCase):
         self.assertEqual(audit_entry["value"], "off")
         self.assertEqual(audit_entry["authorization"], "password-file")
         os.unlink(path)
+
+    def test_password_file_can_enable_unattended_remote_request(self):
+        self.start_daemon({
+            "auto_accept": False,
+            "keep_sudo": False,
+            "special_access": {
+                "settings_phrases": [],
+                "password_phrases": [],
+            },
+        }, extra_env={"FAKE_SUDO_UNLOCKED": "0",
+                      "FAKE_SUDO_PASSWORD": "secret",
+                      "FAKE_SUDO_EXPECT_ASKPASS": "1"})
+        path = os.path.join(self.tmp, "admin-password")
+        with open(path, "wb") as fh:
+            fh.write(b"secret\n")
+        os.chmod(path, 0o600)
+
+        setting = self.run_client(
+            "-s", "set", "auto_accept", "on", "--password-file", path)
+        self.assertEqual(setting.returncode, 0, setting.stderr)
+        state = json.loads(self.run_client("-s", "pull").stdout)
+        self.assertTrue(state["auto_accept"])
+        self.assertTrue(state["sudo_unlocked"])
+        askpass_dirs = [
+            name for name in os.listdir(os.path.join(self.tmp, "rt"))
+            if name.startswith("sudo-request-askpass-")]
+        self.assertEqual(askpass_dirs, [])
+        command = self.run_client("echo", "remote-work", timeout=10)
+        self.assertEqual(command.returncode, 0, command.stderr)
+        self.assertEqual(command.stdout, b"remote-work\n")
+        self.assertTrue(os.path.exists(path))
+        os.unlink(path)
+
+    def test_password_file_auto_accept_releases_waiting_request(self):
+        self.start_daemon({
+            "auto_accept": False,
+            "keep_sudo": False,
+            "confirm_timeout": 30,
+            "special_access": {
+                "settings_phrases": [],
+                "password_phrases": [],
+            },
+        }, extra_env={"FAKE_SUDO_UNLOCKED": "1",
+                      "FAKE_SUDO_PASSWORD": "secret",
+                      "FAKE_SUDO_EXPECT_ASKPASS": "1"})
+
+        pending = {}
+        client = threading.Thread(
+            target=lambda: pending.setdefault(
+                "out", self.run_client("echo", "waiting-request",
+                                       timeout=20)),
+            daemon=True)
+        client.start()
+        path = os.path.join(self.tmp, "admin-password")
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if "Allow? [y/N]" in self.daemon_log_text():
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail(
+                    "ordinary request did not reach its approval prompt")
+
+            with open(path, "wb") as fh:
+                fh.write(b"secret\n")
+            os.chmod(path, 0o600)
+            setting = self.run_client(
+                "-s", "set", "auto_accept", "on", "--password-file", path,
+                timeout=10)
+            self.assertEqual(setting.returncode, 0, setting.stderr)
+
+            client.join(timeout=10)
+            self.assertFalse(client.is_alive(),
+                             "waiting request did not wake")
+            self.assertEqual(
+                pending["out"].returncode, 0, pending["out"].stderr)
+            self.assertEqual(pending["out"].stdout, b"waiting-request\n")
+        finally:
+            if client.is_alive():
+                self.stop_daemon()
+                client.join(timeout=10)
+            if os.path.exists(path):
+                os.unlink(path)
 
     def test_password_file_setting_change_rejects_bad_password(self):
         path = os.path.join(self.tmp, "admin-password")

@@ -2,42 +2,60 @@
 # fake-sudo: test double for /usr/bin/sudo used by the automated suite.
 #
 # Behaviour is driven by environment variables:
-#   FAKE_SUDO_UNLOCKED=1 (default)  -> `sudo -v` / `sudo -n -v` succeed
-#   FAKE_SUDO_UNLOCKED=0            -> `sudo -n -v` fails; `sudo -v` and
-#                                      `sudo -S -k -v` read one line from
-#                                      stdin and compare it to the password
+#   FAKE_SUDO_UNLOCKED=1 (default)  -> an initial sudo timestamp exists
+#   FAKE_SUDO_UNLOCKED=0            -> no initial timestamp exists
 #   FAKE_SUDO_PASSWORD=secret (default)
+#   FAKE_SUDO_EXPECT_ASKPASS=1       -> reject non-askpass password auth
 # Anything else (`sudo -E -- cmd ...`) is executed directly.
 set -u
 
 unlocked="${FAKE_SUDO_UNLOCKED:-1}"
 ticket="${XDG_RUNTIME_DIR:-/tmp}/fake-sudo-ticket"
+invalidated="${ticket}-invalidated"
 
 if [ "${1:-}" = "-n" ]; then
     # `sudo -n -v`: never prompts, reports timestamp state.
+    [ ! -f "$invalidated" ] || exit 1
     [ "$unlocked" = "1" ] || [ -f "$ticket" ]
     exit $?
 fi
 
 validate=0
 force=0
+askpass=0
 for arg in "$@"; do
     [ "$arg" = "-v" ] && validate=1
     [ "$arg" = "-k" ] && force=1
+    [ "$arg" = "-A" ] && askpass=1
 done
+if [ "$force" = "1" ] && [ "$validate" = "0" ] && [ "$#" = "1" ]; then
+    # `sudo -k` alone invalidates the current session's timestamp.
+    rm -f "$ticket"
+    : > "$invalidated"
+    exit 0
+fi
 if [ "$validate" = "1" ]; then
-    # `sudo -v`: succeeds immediately when unlocked, else reads a
-    # password line from stdin like the real password prompt. `-k` forces
-    # the one-time credential path to validate it.
+    # `sudo -v` succeeds with a valid timestamp; `-k` invalidates it.
     if [ "$force" = "1" ]; then
         rm -f "$ticket"
+        : > "$invalidated"
     fi
-    if [ "$force" = "0" ] && { [ "$unlocked" = "1" ] || [ -f "$ticket" ]; }; then
+    if [ "$force" = "0" ] && [ ! -f "$invalidated" ] \
+            && { [ "$unlocked" = "1" ] || [ -f "$ticket" ]; }; then
         exit 0
     fi
-    IFS= read -r pw || exit 1
+    if [ "${FAKE_SUDO_EXPECT_ASKPASS:-0}" = "1" ] && [ "$askpass" != "1" ]; then
+        exit 90
+    fi
+    if [ "$askpass" = "1" ]; then
+        [ -x "${SUDO_ASKPASS:-}" ] || exit 1
+        pw="$("$SUDO_ASKPASS" "Password: " 2>/dev/null)" || exit 1
+    else
+        IFS= read -r pw || exit 1
+    fi
     if [ "$pw" = "${FAKE_SUDO_PASSWORD:-secret}" ]; then
         : > "$ticket"
+        rm -f "$invalidated"
         exit 0
     fi
     exit 1

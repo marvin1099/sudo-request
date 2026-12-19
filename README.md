@@ -142,9 +142,9 @@ sudo-request pacman -Syu
 counts, and whether sudo is unlocked. The status check uses `sudo -n -v`,
 which may refresh the sudo ticket timeout. Setting changes last only until
 changed again or the daemon exits. In particular, `auto_accept on` skips
-confirmation for subsequent ordinary requests; turn it off with another
-settings phrase or an authenticated password-file setting change when
-finished.
+confirmation for requests already waiting at an approval prompt and those
+that arrive later. Turn it off with another settings phrase or an
+authenticated password-file setting change when finished.
 
 `-s set SETTING VALUE PHRASE` changes one runtime setting with a one-use
 settings phrase. Alternatively, `-s set SETTING VALUE --password-file FILE`
@@ -154,28 +154,37 @@ and does not edit system or persistent configuration. The password file
 follows the same ownership, permission, symlink, and cleanup rules as the
 `-s password-file` ticket-refresh form below.
 
-`-s passphrase` consumes a password phrase and refreshes the daemon's sudo
-ticket, but executes no command. The daemon decrypts the sudo password
-locally and never sends or logs it. The ticket lasts for sudo's configured
+`-s passphrase` consumes a generated one-use password phrase (not the raw
+sudo password) and refreshes the daemon's sudo ticket, but executes no
+command. The daemon decrypts the sudo password locally and never sends or
+logs it. The ticket lasts for sudo's configured
 timeout (often five minutes); if `keep_sudo` is on, the daemon refreshes it
 while running. A phrase is spent even if authentication or decryption
 fails; do not retry it.
 
-This does **not** turn on automatic request approval. Ordinary commands
-still need the daemon's `y` approval unless `auto_accept` is on. To work
-unattended, the user must separately provide a settings phrase to turn on
-`auto_accept`; while enabled, ordinary requests are automatically
-approved until it is turned off or the daemon exits. Password and settings
-phrases are distinct lists. Phrase arguments can appear briefly in process
-listings and shell history; quote them and keep those channels private.
+Refreshing the ticket does **not** turn on automatic request approval.
+Ordinary commands still need the daemon's `y` approval unless `auto_accept`
+is on. To work unattended, separately authorize a settings phrase or
+password-file setting change to turn on `auto_accept`; while enabled,
+ordinary requests—including ones already waiting at an approval prompt—are
+automatically approved until it is turned off or the daemon exits. Password
+and settings phrases are distinct lists. Phrase arguments can appear briefly
+in process listings and shell history; quote them and keep those channels
+private.
 
 `-s password-file FILE` is an alternative direct ticket refresh for remote
 use when the user explicitly authorizes it. The daemon reads the password
-from the file, runs no command, and does not log the password or file path.
+from the file, runs no command, does not approve requests, and does not log
+the password or file path.
 The file must be a regular file owned by the current user, inaccessible to
 group/other users (for example, mode `0600`), and not a symlink; it may
 contain one password line up to 4096 bytes. The daemon does not remove it.
 Delete the temporary file after use; while it remains, it can be reused.
+To allow unattended ordinary requests while away, separately authorize and
+run `sudo-request -s set auto_accept on --password-file FILE`. This also
+approves requests already waiting at an approval prompt. The setting is
+runtime-only; turn it off (and restore `keep_sudo` if changed) before
+deleting the password file.
 
 If the daemon restarts with password phrases configured, it can start
 without an interactive sudo prompt; `-s passphrase` can authenticate it

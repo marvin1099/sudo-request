@@ -23,14 +23,17 @@ sudo-request -p -weird-flag         # -p: pass dash-leading commands verbatim
 Only the first argument is parsed as options; use `-s` by itself. Other
 arguments go to the command (`sudo-request cmd -u` passes `-u` to `cmd`).
 
-## Phrase access — strict gate
+## Special access — strict gate
 
 Use any `-s` operation only when the user explicitly says they cannot
 reach their device (for example, while travelling) but still wants
 privileged work done. Do not use it for convenience or routine status
-checks. Phrase lists must be preconfigured; the user supplies each phrase.
-Each phrase works once, even if the operation fails. The user enters their
-sudo password only in the daemon terminal and generates their own phrases.
+checks. Phrase forms require preconfigured lists; the user supplies each
+phrase. Each phrase works once, even if the operation fails. For phrase
+setup, the user enters their sudo password in the daemon terminal and
+generates their own phrases. For remote password-file access, follow the
+secure capture instructions below; never ask for the password in ordinary
+chat.
 
 - `sudo-request -s pull` reads settings and remaining phrase counts; it
   needs no phrase, but is still covered by the gate. It also checks live
@@ -38,27 +41,40 @@ sudo password only in the daemon terminal and generates their own phrases.
 - `sudo-request -s set SETTING VALUE PHRASE` changes one runtime setting
   (`SETTING`: `auto_accept` or `keep_sudo`; `VALUE`: `on` or `off`) and
   needs a settings phrase. `auto_accept on` approves all ordinary requests
-  until switched off or daemon exit; use it only with explicit authorization.
+  including ones already waiting at an approval prompt, until switched off
+  or daemon exit; use it only with explicit authorization.
 - `sudo-request -s set SETTING VALUE --password-file FILE` is an alternative
   that authenticates the user's sudo credential before changing the runtime
   setting. It runs no command and does not change persistent/system settings.
-  Use only a path the user explicitly provides, or a file created through a
-  harness-provided secure password-capture-to-file workflow. The user may
-  prepare the file on the daemon host over SSH or another secure channel;
-  never put the password in chat, SSH command text, shell arguments/history,
-  or logs.
+  `sudo-request -s passphrase PHRASE` instead expects a generated one-use
+  phrase, not the user's raw sudo password.
 - `sudo-request -s passphrase PHRASE` refreshes sudo's ticket; it runs no
   command and approves no requests. The ticket lasts for sudo's timeout
-  unless `keep_sudo` is on. Unattended requests also need separate
-  authorization to turn on `auto_accept`.
-- `sudo-request -s password-file FILE` refreshes the ticket from a private
-  password file, runs no command, and leaves the file in place. Use only a
-  path the user explicitly provides; the file must be user-owned, regular,
-  mode `0600` or stricter, and not a symlink. The same file requirements
-  apply to password-file settings changes. Remind the user to delete it
-  after use; the daemon does not remove it.
-- If phrases are not set up, tell the user to press `g` in the daemon
-  terminal. Setup requires GnuPG (`gpg`); the user handles it.
+  unless `keep_sudo` is on. `-s password-file FILE` also only refreshes the
+  ticket; it does not approve queued/future requests by itself. Remind the
+  user that unlocking alone leaves local approval prompts in place.
+- Only if the user explicitly authorizes unattended approvals while away,
+  enable `auto_accept` with an authorized settings phrase or
+  `sudo-request -s set auto_accept on --password-file FILE`. The file form
+  authenticates the password and enables approval bypass for all ordinary
+  requests handled by this daemon until switched off or daemon exit. If
+  `keep_sudo` is off and the work may outlast sudo's timeout, separately
+  authorize `sudo-request -s set keep_sudo on --password-file FILE` too.
+  Enabling `auto_accept` also approves ordinary requests already waiting at
+  an approval prompt. After the authorized work, turn `auto_accept` off
+  (and restore `keep_sudo` if you changed it) and delete any temporary
+  password file.
+- For both password-file forms, use only a path the user explicitly provides
+  or one returned by the harness's secure password-capture-to-file flow (in
+  T3 Code, use `request_secret` with private file delivery when available).
+  Confirm the file is on the daemon host, user-owned, regular, mode `0600` or
+  stricter, and not a symlink. The user may prepare it over SSH or another
+  secure channel. Never ask for or receive the password in ordinary chat, or
+  put it in SSH command text, shell arguments/history, or logs. The daemon
+  leaves the file in place; remind the user to remove it after authorized work.
+- If the user chooses phrase access and lists are not set up, tell them to
+  press `g` in the daemon terminal. Phrase setup requires GnuPG (`gpg`); the
+  user handles it. Password-file access does not require phrase setup.
 
 Phrase arguments may appear in process listings or shell history; never
 echo or log them. Let `sudo-request` manage the daemon; do not edit its config

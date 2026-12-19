@@ -322,6 +322,96 @@ def read_private_password_file(path: str) -> bytearray:
         os.close(fd)
 
 
+def _create_askpass_files(password: bytes) -> tuple[str, str, str]:
+    """Create a short-lived private credential file and sudo askpass helper."""
+    directory = tempfile.mkdtemp(
+        prefix="sudo-request-askpass-", dir=runtime_dir())
+    password_path = os.path.join(directory, "password")
+    helper_path = os.path.join(directory, "askpass")
+    try:
+        fd = os.open(
+            password_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | getattr(os, "O_CLOEXEC", 0),
+            0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(password)
+
+        helper = f"""#!{sys.executable}
+import os
+import stat
+import sys
+
+path = {password_path!r}
+fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW)
+try:
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077):
+        raise SystemExit(1)
+    data = os.read(fd, 4097)
+    if (not data or len(data) > 4096 or b"\\0" in data
+            or b"\\n" in data or b"\\r" in data):
+        raise SystemExit(1)
+    sys.stdout.buffer.write(data + b"\\n")
+finally:
+    os.close(fd)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+"""
+        fd = os.open(
+            helper_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            | getattr(os, "O_CLOEXEC", 0),
+            0o700)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(helper)
+        os.chmod(helper_path, 0o700)
+        return directory, password_path, helper_path
+    except BaseException:
+        for path in (password_path, helper_path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        try:
+            os.rmdir(directory)
+        except OSError:
+            pass
+        raise
+
+
+def _remove_askpass_files(directory: str, password_path: str,
+                          helper_path: str) -> None:
+    """Best-effort cleanup of the private one-use askpass files."""
+    try:
+        fd = os.open(
+            password_path,
+            os.O_WRONLY | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW)
+        try:
+            remaining = os.fstat(fd).st_size
+            while remaining:
+                written = os.write(fd, b"\0" * min(remaining, 4096))
+                if written <= 0:
+                    break
+                remaining -= written
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    for path in (password_path, helper_path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    try:
+        os.rmdir(directory)
+    except OSError:
+        pass
+
+
 def read_masked_password(prompt: str) -> str:
     """Read a TTY password, displaying one asterisk per printable char."""
     try:
@@ -802,18 +892,24 @@ class Console:
     mode is kept as fallback for pipes). When a worker is waiting for an
     answer, input is routed to it; otherwise single-key commands toggle
     settings immediately. Typing 'a', 'k' or 's' *during* a confirmation
-    prompt toggles/shows settings and re-asks instead of answering.
+    prompt toggles/shows settings; enabling auto-accept approves that
+    waiting request.
     """
+
+    _AUTO_ACCEPT_WAKE = object()
 
     def __init__(self, daemon: "Daemon") -> None:
         self.daemon = daemon
-        self._responses: queue.Queue[str] = queue.Queue()
+        self._responses: queue.Queue[object] = queue.Queue()
         self._awaiting = threading.Event()
         self._write_lock = threading.Lock()
         # Held for a whole authenticate->confirm sequence so concurrent
         # requests can't steal each other's answers or interleave password
         # prompts on the terminal.
         self.prompt_lock = threading.Lock()
+        # Serialize sudo authentication even for file-based special access,
+        # which may run while an ordinary request waits for approval.
+        self.sudo_auth_lock = threading.Lock()
         # Set while sudo may be reading a password from the terminal: the
         # input loop must not touch stdin then, or it would steal sudo's
         # keystrokes (stdin and /dev/tty share the terminal input queue).
@@ -1055,9 +1151,10 @@ class Console:
 
     # -- prompts -----------------------------------------------------
     def _ask(self, prompt: str, timeout: float) -> str:
-        """Ask one question; 'a'/'k' toggle and 's' shows settings,
-        each re-asking instead of answering."""
+        """Ask one question; enabling auto-accept approves this request."""
         while True:
+            if self.daemon.auto_accept:
+                return "y"
             # Drop answers meant for an older, already finished prompt so
             # a late keystroke can't decide a later question (or linger
             # past a timeout and be mistaken for a fresh answer).
@@ -1066,15 +1163,23 @@ class Console:
                     self._responses.get_nowait()
             except queue.Empty:
                 pass
-            with self._write_lock:
-                print(prompt, end="", flush=True)
+            if self.daemon.auto_accept:
+                return "y"
             self._awaiting.set()
             try:
+                with self._write_lock:
+                    print(prompt, end="", flush=True)
                 answer = self._responses.get(timeout=timeout)
             except queue.Empty:
-                return ""
+                return "y" if self.daemon.auto_accept else ""
             finally:
                 self._awaiting.clear()
+            if answer is self._AUTO_ACCEPT_WAKE:
+                if self.daemon.auto_accept:
+                    return "y"
+                continue
+            if not isinstance(answer, str):
+                continue
             lowered = answer.strip().lower()
             if lowered in ("a", "auto"):
                 self.daemon.toggle_auto_accept()
@@ -1097,8 +1202,9 @@ class Console:
         self.say(f"[{rid}] [sudo] authenticating "
                  "(password prompt below if needed)...")
         try:
-            with self.input_suspended():
-                result = subprocess.run(["sudo", "-v"])
+            with self.sudo_auth_lock:
+                with self.input_suspended():
+                    result = subprocess.run(["sudo", "-v"])
         except OSError as exc:
             self.say(f"[{rid}] sudo not available: {exc}")
             return False
@@ -1113,13 +1219,39 @@ class Console:
         """Refresh the daemon's sudo ticket using a supplied password."""
         self.say(f"[{rid}] authenticating with {source}...")
         try:
-            result = subprocess.run(
-                ["sudo", "-S", "-k", "-v"], input=password + b"\n",
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=30)
+            directory, password_path, helper_path = _create_askpass_files(
+                password)
+        except OSError as exc:
+            self.say(f"[{rid}] could not prepare private sudo authentication: "
+                     f"{exc}")
+            return False
+        try:
+            env = dict(os.environ)
+            env["SUDO_ASKPASS"] = helper_path
+            with self.sudo_auth_lock:
+                # `sudo -k -v` authenticates but deliberately does not save
+                # a timestamp. Invalidate this daemon's ticket separately,
+                # then let `sudo -v` create the fresh timestamp.
+                invalidate = subprocess.run(
+                    ["sudo", "-k"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=5)
+                if invalidate.returncode != 0:
+                    self.say(f"[{rid}] could not reset sudo timestamp")
+                    return False
+                result = subprocess.run(
+                    # Preserve stdin/controlling TTY so sudo records the
+                    # timestamp for the same terminal used by later requests.
+                    # `input=` would replace stdin with a pipe; askpass feeds
+                    # the credential without changing that terminal context.
+                    ["sudo", "-A", "-v"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=30, env=env)
         except (OSError, subprocess.TimeoutExpired) as exc:
             self.say(f"[{rid}] sudo authentication error: {exc}")
             return False
+        finally:
+            _remove_askpass_files(directory, password_path, helper_path)
         return result.returncode == 0
 
     def confirm(self, rid: str, display: str, timeout: float) -> bool:
@@ -1130,6 +1262,10 @@ class Console:
             timeout,
         )
         return answer.strip().lower().startswith("y")
+
+    def notify_auto_accept(self) -> None:
+        """Wake a confirmation currently waiting for an approval response."""
+        self._responses.put(self._AUTO_ACCEPT_WAKE)
 
 
 def on_off(flag: bool) -> str:
@@ -1188,7 +1324,21 @@ class Daemon:
         # deleting it for a fresh first-run setup).
         with self._settings_lock:
             self.auto_accept = not self.auto_accept
-        self.console.say(f"[settings] auto-accept={on_off(self.auto_accept)}")
+            want = self.auto_accept
+        if want:
+            self.console.notify_auto_accept()
+        self.console.say(f"[settings] auto-accept={on_off(want)}")
+
+    def set_auto_accept(self, want: bool, source: str = "") -> None:
+        """Set runtime auto-accept and release any in-flight confirmation."""
+        with self._settings_lock:
+            was_enabled = self.auto_accept
+            self.auto_accept = want
+        if want and not was_enabled:
+            self.console.notify_auto_accept()
+        suffix = f" ({source})" if source else ""
+        self.console.say(
+            f"[settings] auto-accept={on_off(want)}{suffix}")
 
     def toggle_keep_sudo(self) -> None:
         with self._settings_lock:
@@ -1256,8 +1406,9 @@ class Daemon:
                 self.console.say("[keepalive] timestamp expired; "
                                  "re-authenticating")
                 try:
-                    with self.console.input_suspended():
-                        result = subprocess.run(["sudo", "-v"])
+                    with self.console.sudo_auth_lock:
+                        with self.console.input_suspended():
+                            result = subprocess.run(["sudo", "-v"])
                 except OSError as exc:
                     self.console.say(f"[keepalive] sudo error: {exc}")
                     continue
@@ -1615,6 +1766,23 @@ class Daemon:
         except OSError:
             pass
 
+    @contextmanager
+    def _special_prompt_guard(self):
+        """Serialize special actions except while a prompt awaits approval."""
+        lock = self.console.prompt_lock
+        if lock.acquire(blocking=False):
+            try:
+                yield
+            finally:
+                lock.release()
+            return
+        if (self.console._awaiting.is_set()
+                and not self.console._input_paused.is_set()):
+            yield
+            return
+        with lock:
+            yield
+
     @staticmethod
     def _pool_count(access: dict, name: str) -> int:
         records = access.get(name, [])
@@ -1645,7 +1813,8 @@ class Daemon:
                 "The ticket lasts for sudo's normal timeout unless "
                 "keep_sudo is on.",
                 "Normal requests still require approval unless auto_accept "
-                "is on.",
+                "is on; enabling it also approves a request currently "
+                "waiting at its approval prompt.",
                 "Checking sudo_unlocked may refresh the sudo ticket timeout.",
                 "To generate or replace both phrase lists, press 'g' in "
                 "the daemon terminal.",
@@ -1675,7 +1844,7 @@ class Daemon:
             self._special_reply(conn, "setting value must be on or off", 1)
             return
 
-        with self.console.prompt_lock:
+        with self._special_prompt_guard():
             password_file_args = request.get("argv", [])
             if password_file_args:
                 if len(password_file_args) != 1 or request["phrase"]:
@@ -1741,11 +1910,7 @@ class Daemon:
 
             want = request["value"] == "on"
             if setting == "auto_accept":
-                with self._settings_lock:
-                    self.auto_accept = want
-                self.console.say(
-                    f"[settings] auto-accept={on_off(want)} "
-                    f"({authorization})")
+                self.set_auto_accept(want, authorization)
                 changed = True
             else:
                 changed = self.set_keep_sudo(want, interactive=False)
@@ -1775,21 +1940,22 @@ class Daemon:
             self._special_reply(
                 conn, f"{setting}={on_off(want)} (runtime only)\n")
 
-    def _special_password(self, request: dict) -> bytearray | None:
-        """Consume a password phrase and decrypt its one-use credential."""
+    def _special_password(self, request: dict
+                          ) -> tuple[bytearray | None, str]:
+        """Consume and decrypt a password phrase with a safe failure stage."""
         record = self._consume_phrase(
             "password_phrases", request["phrase"])
         if record is None:
-            return None
+            return None, "phrase-not-matched-or-not-consumed"
         try:
             encrypted = base64.b64decode(
                 record["encrypted_password"], validate=True)
             password = _gpg_decrypt(encrypted, request["phrase"])
         except (KeyError, TypeError, ValueError, RuntimeError, OSError):
-            return None
+            return None, "saved-password-decryption-failed"
         if not password or len(password) > 4096:
-            return None
-        return bytearray(password)
+            return None, "saved-password-decryption-failed"
+        return bytearray(password), ""
 
     def _handle_sudo_unlock(self, conn: socket.socket, rid: str,
                             uid: int | None, request: dict,
@@ -1802,10 +1968,12 @@ class Daemon:
             "mode": "sudo-unlock",
             "source": source,
         }
-        with self.console.prompt_lock:
+        with self._special_prompt_guard():
             if source == "password-phrase":
-                password = self._special_password(request)
+                password, phrase_failure_stage = self._special_password(
+                    request)
             else:
+                phrase_failure_stage = ""
                 try:
                     if len(request.get("argv", [])) != 1:
                         raise ValueError(
@@ -1820,8 +1988,20 @@ class Daemon:
                         conn, f"password file rejected: {exc}", 1)
                     return
             if password is None:
-                self.console.audit(rid, "ONE-TIME PASSWORD PHRASE FAILED")
+                if (source == "password-phrase"
+                        and phrase_failure_stage
+                        == "saved-password-decryption-failed"):
+                    self.console.audit(
+                        rid, "ONE-TIME PASSWORD PHRASE FAILED; saved "
+                        "credential could not be decrypted")
+                else:
+                    self.console.audit(
+                        rid, "ONE-TIME PASSWORD PHRASE FAILED")
                 entry["decision"] = "one-time-phrase-failed"
+                if source == "password-phrase":
+                    # Keep the client response intentionally indistinguishable;
+                    # this sanitized stage is only for the daemon audit log.
+                    entry["failure_stage"] = phrase_failure_stage
                 self.audit_event(entry)
                 self._special_reply(
                     conn, "password phrase is invalid, already used, or "
@@ -1853,8 +2033,17 @@ class Daemon:
             self.console.audit(rid, "SUDO UNLOCKED; NO COMMAND RUN")
             entry["decision"] = "password-unlocked"
             self.audit_event(entry)
+            message = "sudo timestamp refreshed; no command was run\n"
+            if not self.auto_accept:
+                message += (
+                    "This does not remove local approval prompts. If you are "
+                    "away and explicitly authorize unattended ordinary "
+                    "requests, enable auto_accept separately with a settings "
+                    "phrase or the private password-file setting form:\n"
+                    "  sudo-request -s set auto_accept on "
+                    "--password-file FILE\n")
             self._special_reply(
-                conn, "sudo timestamp refreshed; no command was run\n")
+                conn, message)
 
     # -- per-request worker ------------------------------------------
     def handle_connection(self, conn: socket.socket) -> None:
@@ -2457,7 +2646,8 @@ once, even if the operation fails.
       Checks sudo status with `sudo -n -v`, which may refresh its timeout.
   sudo-request -s set SETTING VALUE SETTINGS-PHRASE
       Change one setting for this daemon session. auto_accept on approves
-      ordinary requests until switched off or the daemon exits.
+      ordinary requests, including one already waiting for approval, until
+      switched off or the daemon exits.
   sudo-request -s set SETTING VALUE --password-file FILE
       Authenticate with sudo and change one runtime setting; runs no command.
       The private file has the same ownership, permissions, and symlink
@@ -2468,8 +2658,17 @@ once, even if the operation fails.
       requests still need approval unless auto_accept is on.
   sudo-request -s password-file FILE
       Refresh the sudo ticket from a private password file; runs no command.
+      Does not approve requests.
       File must be user-owned, regular, mode 0600 or stricter, and not a
       symlink. The daemon leaves it in place; remove it after use.
+
+TRAVEL / UNATTENDED USE
+Refreshing the sudo ticket alone is not enough: ordinary requests still
+need local approval. If the user explicitly authorizes unattended work,
+separately enable auto_accept with a settings phrase or:
+  sudo-request -s set auto_accept on --password-file FILE
+This daemon-wide runtime setting also approves requests already waiting
+at an approval prompt; it ends when switched off or the daemon exits.
 
 Quote phrases; they may appear in process listings or shell history. Press
 'g' in the daemon terminal to create lists; setup requires gpg and an
