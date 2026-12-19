@@ -110,6 +110,8 @@ starts with `-`. Everything else is the command, verbatim.
 
 Letters combine (`-up`). A leading `-p` forces literal treatment:
 `sudo-request -p -weird-flag` runs `-weird-flag` instead of erroring.
+The exact forms `sudo-request -p -h` and `sudo-request -p --help` display
+sudo's own help directly.
 Use `-s` on its own; it does not combine with other short options.
 
 ### One-time phrase access

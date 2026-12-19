@@ -43,6 +43,11 @@ class RoundtripTest(DaemonCase, unittest.TestCase):
         out = self.run_client("-p", "echo", "fine")
         self.assertEqual(out.stdout, b"fine\n")
 
+    def test_passthrough_sudo_help(self):
+        out = self.run_client("-p", "-h")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout, b"fake sudo help\n")
+
     def test_concurrent_cwd_isolation(self):
         da = os.path.join(self.tmp, "cwda")
         db = os.path.join(self.tmp, "cwdb")

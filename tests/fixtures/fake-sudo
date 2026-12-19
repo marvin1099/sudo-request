@@ -13,6 +13,11 @@ unlocked="${FAKE_SUDO_UNLOCKED:-1}"
 ticket="${XDG_RUNTIME_DIR:-/tmp}/fake-sudo-ticket"
 invalidated="${ticket}-invalidated"
 
+if [ "$#" = "1" ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+    printf 'fake sudo help\n'
+    exit 0
+fi
+
 if [ "${1:-}" = "-n" ]; then
     # `sudo -n -v`: never prompts, reports timestamp state.
     [ ! -f "$invalidated" ] || exit 1

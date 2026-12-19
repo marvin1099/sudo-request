@@ -24,6 +24,10 @@ class ParseTest(unittest.TestCase):
                          ("run", False, ["printf", "hi"]))
         self.assertEqual(mod.parse_cli(["-p", "-weird", "--foo"]),
                          ("run", False, ["-weird", "--foo"]))
+        self.assertEqual(mod.parse_cli(["-p", "-h"]),
+                         ("sudo-help", False, []))
+        self.assertEqual(mod.parse_cli(["-p", "--help"]),
+                         ("sudo-help", False, []))
 
     def test_delegated(self):
         self.assertEqual(mod.parse_cli(["-u", "echo", "x"]),
